@@ -1,0 +1,10 @@
+UVLink 0.1.0-dev (2026-12-18)
+  First test version.
+  * MURS mode and HAM mode (2 m / 70 cm), BTech MURS-V2/V1 and UV-5R
+  * Modem UV1 (AFSK 1200), UV2 (QPSK 2400), UV3 (8PSK 4800), Reed-Solomon, adaptive equalizer
+  * Messages, files, forms, send to everyone with "Ask for missing parts"
+  * Roll call (click to check in), Who hears me?, Get file (one sender at a time)
+  * At station (7 minutes, fixed), Network ON in HAM mode, relay via a Network ON station
+  * Photo shrinker (Small/Medium/Large, hidden details removed), time-on-air warning on every file
+  * Update button, LAN test, 10 dark themes (Olive drab default), double-click install for Windows and Mac
+  * No logs

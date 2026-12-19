@@ -1,0 +1,486 @@
+# UVLink - Copyright (C) 2026 MRVDA (github.com/MRVDA/UVLink)
+#
+# This program is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software Foundation,
+# either version 3 of the License, or (at your option) any later version.
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE. See the GNU General Public License (LICENSE file) for details.
+"""Sound card, PTT and the LAN test link. Everything is kept in memory; nothing is written to disk."""
+
+import socket
+import struct
+import threading
+import time
+import random
+
+import numpy as np
+
+from . import modem
+
+FS = modem.FS
+
+try:
+    import sounddevice as sd
+except Exception:          # PortAudio missing: the program still opens, LAN test still works
+    sd = None
+
+
+# ---------------------------------------------------------------- resampling
+
+def _lowpass(cut, fs, n=63):
+    t = np.arange(n) - (n - 1) / 2
+    h = np.sinc(2 * cut / fs * t) * np.hamming(n)
+    return (h / h.sum()).astype(np.float32)
+
+
+class Resampler:
+    """Streaming resampler (anti-alias FIR + linear interpolation)."""
+
+    def __init__(self, fs_in, fs_out):
+        self.fi, self.fo = float(fs_in), float(fs_out)
+        self.ratio = self.fi / self.fo
+        cut = min(self.fi, self.fo) * 0.45
+        self.h = _lowpass(min(cut, 4300.0), self.fi) if self.fi > self.fo else None
+        self.hist = np.zeros(0 if self.h is None else len(self.h) - 1, dtype=np.float32)
+        self.pos = 0.0          # read position (input samples) relative to buffer start
+        self.buf = np.zeros(0, dtype=np.float32)
+
+    def process(self, x):
+        x = np.asarray(x, dtype=np.float32)
+        if self.h is not None:
+            xx = np.concatenate((self.hist, x))
+            y = np.convolve(xx, self.h, mode="valid").astype(np.float32)
+            self.hist = xx[-(len(self.h) - 1):]
+        else:
+            y = x
+        self.buf = np.concatenate((self.buf, y))
+        n_out = int((len(self.buf) - 1 - self.pos) / self.ratio)
+        if n_out <= 0:
+            return np.zeros(0, dtype=np.float32)
+        t = self.pos + np.arange(n_out) * self.ratio
+        out = np.interp(t, np.arange(len(self.buf)), self.buf).astype(np.float32)
+        self.pos = t[-1] + self.ratio
+        drop = int(self.pos)
+        self.buf = self.buf[drop:]
+        self.pos -= drop
+        return out
+
+
+def resample_block(x, fs_in, fs_out):
+    r = Resampler(fs_in, fs_out)
+    return np.concatenate((r.process(x), r.process(np.zeros(256, dtype=np.float32))))
+
+
+# ---------------------------------------------------------------- devices
+
+def refresh_devices():
+    if sd is None:
+        return
+    try:
+        sd._terminate()
+        sd._initialize()
+    except Exception:
+        pass
+
+
+def list_devices():
+    """-> (inputs, outputs): lists of names, the system default first. Only plugged-in devices."""
+    if sd is None:
+        return [], []
+    refresh_devices()
+    try:
+        devs = sd.query_devices()
+        hostapis = sd.query_hostapis()
+        din, dout = sd.default.device
+    except Exception:
+        return [], []
+    # on Windows the same card shows up once per driver type; prefer one host API
+    pref = None
+    for i, h in enumerate(hostapis):
+        if "MME" in h["name"]:
+            pref = i
+    ins, outs = [], []
+    for i, d in enumerate(devs):
+        if pref is not None and d["hostapi"] != pref:
+            continue
+        name = d["name"]
+        if d["max_input_channels"] > 0:
+            (ins.insert(0, name) if i == din else ins.append(name))
+        if d["max_output_channels"] > 0:
+            (outs.insert(0, name) if i == dout else outs.append(name))
+    dedup = lambda l: list(dict.fromkeys(l))
+    return dedup(ins), dedup(outs)
+
+
+def _find_device(name, kind):
+    if sd is None or not name:
+        return None
+    try:
+        for i, d in enumerate(sd.query_devices()):
+            if d["name"] == name and d["max_%s_channels" % kind] > 0:
+                return i
+    except Exception:
+        pass
+    return None
+
+
+def list_serial_ports():
+    try:
+        from serial.tools import list_ports
+        return [p.device for p in list_ports.comports()]
+    except Exception:
+        return []
+
+
+# ---------------------------------------------------------------- PTT
+
+class PTT:
+    """VOX (the interface keys from the audio, e.g. SignaLink), serial RTS/DTR, or CM108 GPIO."""
+
+    METHODS = ["VOX (audio keys the radio)", "Serial port RTS", "Serial port DTR", "USB sound card GPIO (CM108)"]
+
+    def __init__(self, method=0, port="", gpio=3):
+        self.method, self.port, self.gpio = method, port, gpio
+        self.ser = None
+        self.hid = None
+        self.error = ""
+        self._open()
+
+    def _open(self):
+        try:
+            if self.method in (1, 2) and self.port:
+                import serial
+                self.ser = serial.Serial(self.port)
+                self.ser.rts = False
+                self.ser.dtr = False
+            elif self.method == 3:
+                import hid
+                for d in hid.enumerate():
+                    if d.get("vendor_id") == 0x0D8C:
+                        self.hid = hid.device()
+                        self.hid.open_path(d["path"])
+                        break
+                if self.hid is None:
+                    self.error = "No CM108 USB sound card found"
+        except Exception as e:
+            self.error = str(e)
+
+    def set(self, on):
+        try:
+            if self.ser is not None:
+                if self.method == 1:
+                    self.ser.rts = on
+                else:
+                    self.ser.dtr = on
+            elif self.hid is not None:
+                mask = 1 << (int(self.gpio) - 1)
+                self.hid.write([0, 0, mask, mask if on else 0, 0])
+        except Exception as e:
+            self.error = str(e)
+
+    def close(self):
+        try:
+            self.set(False)
+            if self.ser is not None:
+                self.ser.close()
+            if self.hid is not None:
+                self.hid.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- audio engine
+
+class AudioEngine:
+    """Collects received audio (at 9600 Hz) into a rolling buffer, plays transmissions with PTT.
+
+    lan=True replaces the sound card with UDP broadcast audio between UVLink computers on the
+    same home network (the LAN test)."""
+
+    KEEP = FS * 40          # seconds of audio kept for decoding
+
+    def __init__(self, in_name="", out_name="", lan=False, ptt=None, level=0.5, on_error=None):
+        self.lan = lan
+        self.ptt = ptt or PTT(0)
+        self.level = level
+        self.on_error = on_error or (lambda m: None)
+        self.lock = threading.Lock()
+        self.buf = np.zeros(0, dtype=np.float32)
+        self.base = 0                       # absolute index of buf[0]
+        self.transmitting = False
+        self.stop_tx = threading.Event()
+        self.rms = 0.0
+        self.running = True
+        self.dev_rate = 48000
+        self.in_stream = None
+        self.in_name, self.out_name = in_name, out_name
+        self.out_dev = None
+        if lan:
+            self._lan_start()
+        else:
+            self._card_start()
+
+    # ---- sound card
+    def _card_start(self):
+        if sd is None:
+            self.on_error("Sound support is missing. Re-run Install UVLink.")
+            return
+        din = _find_device(self.in_name, "input")
+        self.out_dev = _find_device(self.out_name, "output")
+        for rate in (48000, 44100):
+            try:
+                self.rs_in = Resampler(rate, FS)
+                self.in_stream = sd.InputStream(device=din, channels=1, samplerate=rate, dtype="float32",
+                                                blocksize=int(rate * 0.05), callback=self._in_cb)
+                self.in_stream.start()
+                self.dev_rate = rate
+                return
+            except Exception as e:
+                err = str(e)
+        self.on_error("Can't open the sound card: " + err)
+
+    def _in_cb(self, indata, frames, t, status):
+        y = self.rs_in.process(indata[:, 0])
+        self._push(y)
+
+    def _push(self, y):
+        if len(y) == 0:
+            return
+        self.rms = 0.8 * self.rms + 0.2 * float(np.sqrt(np.mean(y * y)))
+        if self.transmitting:
+            y = np.zeros_like(y)            # ignore our own transmission
+        with self.lock:
+            self.buf = np.concatenate((self.buf, y))
+            extra = len(self.buf) - self.KEEP
+            if extra > 0:
+                self.buf = self.buf[extra:]
+                self.base += extra
+
+    def snapshot(self):
+        with self.lock:
+            return self.buf.copy(), self.base
+
+    def recent_level(self, seconds=0.3):
+        with self.lock:
+            n = int(seconds * FS)
+            seg = self.buf[-n:]
+        if len(seg) == 0:
+            return 0.0
+        return float(np.sqrt(np.mean(seg * seg)))
+
+    # ---- transmit
+    def transmit(self, audio9600):
+        """Blocking: key PTT, play, unkey. Returns False if stopped with STOP."""
+        self.stop_tx.clear()
+        audio = np.asarray(audio9600, dtype=np.float32) * float(self.level)
+        self.transmitting = True
+        ok = True
+        try:
+            self.ptt.set(True)
+            time.sleep(0.05)
+            if self.lan:
+                ok = self._lan_send(audio)
+            else:
+                ok = self._card_play(audio)
+            time.sleep(0.08)
+        finally:
+            self.ptt.set(False)
+            time.sleep(0.15)
+            self.transmitting = False
+        return ok
+
+    def _card_play(self, audio):
+        if sd is None:
+            return False
+        y = resample_block(audio, FS, self.dev_rate)
+        y = np.concatenate((y, np.zeros(int(self.dev_rate * 0.05), dtype=np.float32)))
+        try:
+            with sd.OutputStream(device=self.out_dev, channels=1, samplerate=self.dev_rate, dtype="float32") as st:
+                step = int(self.dev_rate * 0.1)
+                for i in range(0, len(y), step):
+                    if self.stop_tx.is_set():
+                        return False
+                    st.write(y[i:i + step].reshape(-1, 1))
+        except Exception as e:
+            self.on_error("Can't play audio: " + str(e))
+            return False
+        return True
+
+    def play_test_tone(self, seconds=3.0, freq=1700.0):
+        n = np.arange(int(seconds * FS))
+        return self.transmit((0.95 * np.sin(2 * np.pi * freq * n / FS)).astype(np.float32))
+
+    # ---- LAN test
+    LAN_PORT = 47777
+
+    def _lan_start(self):
+        self.my_id = random.getrandbits(32)
+        self.lan_peers = {}
+        self.sock_tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock_tx.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        self.sock_rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock_rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            self.sock_rx.bind(("", self.LAN_PORT))
+        except OSError as e:
+            self.on_error("LAN test can't start: " + str(e))
+            return
+        self.sock_rx.settimeout(0.5)
+        threading.Thread(target=self._lan_rx, daemon=True).start()
+        threading.Thread(target=self._lan_clock, daemon=True).start()
+
+    def _lan_rx(self):
+        while self.running:
+            try:
+                data, addr = self.sock_rx.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if len(data) < 8 or data[:4] != b"UVLA":
+                continue
+            sid = struct.unpack(">I", data[4:8])[0]
+            if sid == self.my_id:
+                continue
+            pcm = np.frombuffer(data[8:], dtype="<i2").astype(np.float32) / 32767.0
+            with self.lock:
+                st = self.lan_peers.setdefault(sid, {"q": [], "n": 0, "playing": False, "last": 0.0})
+                st["q"].append(pcm)
+                st["n"] += len(pcm)
+                st["last"] = time.time()
+
+    def _lan_clock(self):
+        """Every 20 ms, mix what each other computer sent into the receive buffer (plus a little hiss).
+        A 0.25 s jitter buffer keeps network hiccups from putting gaps in the middle of a transmission."""
+        step = FS // 50
+        prebuf = FS // 4
+        nxt = time.time()
+        while self.running:
+            nxt += 0.02
+            mix = np.random.normal(0, 0.002, step).astype(np.float32)
+            now = time.time()
+            with self.lock:
+                for sid, st in list(self.lan_peers.items()):
+                    if not st["playing"]:
+                        if st["n"] >= prebuf or (st["n"] > 0 and now - st["last"] > 0.3):
+                            st["playing"] = True
+                        else:
+                            continue
+                    if st["n"] >= step or now - st["last"] > 0.3:
+                        cat = np.concatenate(st["q"]) if st["q"] else np.zeros(0, dtype=np.float32)
+                        k = min(step, len(cat))
+                        mix[:k] += cat[:k]
+                        rest = cat[k:]
+                        st["q"] = [rest] if len(rest) else []
+                        st["n"] = len(rest)
+                    if st["n"] == 0 and now - st["last"] > 0.3:
+                        st["playing"] = False
+            self._push(mix)
+            d = nxt - time.time()
+            if d > 0:
+                time.sleep(d)
+            else:
+                nxt = time.time()
+
+    def _lan_send(self, audio):
+        step = FS // 50
+        pcm = (np.clip(audio, -1, 1) * 32767).astype("<i2")
+        t = time.time()
+        for i in range(0, len(pcm), step):
+            if self.stop_tx.is_set():
+                return False
+            pkt = b"UVLA" + struct.pack(">I", self.my_id) + pcm[i:i + step].tobytes()
+            try:
+                self.sock_tx.sendto(pkt, ("255.255.255.255", self.LAN_PORT))
+            except OSError as e:
+                self.on_error("LAN test send failed: " + str(e))
+                return False
+            t += 0.02
+            d = t - time.time()
+            if d > 0:
+                time.sleep(d)
+        return True
+
+    def close(self):
+        self.running = False
+        self.stop_tx.set()
+        try:
+            if self.in_stream is not None:
+                self.in_stream.stop()
+                self.in_stream.close()
+        except Exception:
+            pass
+        try:
+            self.ptt.close()
+        except Exception:
+            pass
+        if self.lan:
+            for s in (self.sock_tx, self.sock_rx):
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+
+class Decoder(threading.Thread):
+    """Watches the receive buffer and hands every decoded transmission to on_frame()."""
+
+    def __init__(self, audio, on_frame):
+        super().__init__(daemon=True)
+        self.audio, self.on_frame = audio, on_frame
+        self.searched = 0          # absolute sample index searched up to
+        self.pending = []          # absolute sync positions waiting for more audio
+        self.receiving_until = 0.0
+        self.running = True
+
+    def run(self):
+        while self.running:
+            time.sleep(0.4)
+            try:
+                self.step()
+            except Exception:
+                pass
+
+    def step(self):
+        x, base = self.audio.snapshot()
+        now = time.time()
+        if len(x) < FS:
+            return
+        end_abs = base + len(x)
+        start_abs = max(base, self.searched - 400)
+        # only look at audio from the oldest frame still being received (plus margin)
+        first = min([start_abs] + self.pending) - 2 * FS
+        cut = max(0, first - base)
+        x = x[cut:]
+        base += cut
+        soft = modem.afsk_soft(x)
+        syncs = modem.find_syncs(soft, start=max(0, start_abs - base))
+        for s in syncs:
+            a = base + s
+            if all(abs(a - p) > modem.SPB * 16 for p in self.pending):
+                self.pending.append(a)
+                self.receiving_until = time.time() + 2.0
+        keep = []
+        for a in sorted(self.pending):
+            i = a - base
+            if i < 0:
+                continue
+            d = modem.decode_at(x, soft, i)
+            if d == "wait":
+                if end_abs - a < FS * 30:
+                    keep.append(a)
+                    self.receiving_until = time.time() + 1.0
+                continue
+            if isinstance(d, modem.Decoded):
+                self.searched = max(self.searched, base + d.end)
+                end_time = now - (end_abs - (base + d.end)) / FS
+                try:
+                    self.on_frame(d, end_time)
+                except Exception:
+                    import traceback; traceback.print_exc()
+        self.pending = keep
+        self.searched = max(self.searched, end_abs - len(modem._SYNC_TPL) - modem.SPB * 4)
+
+    def busy(self):
+        return time.time() < self.receiving_until
