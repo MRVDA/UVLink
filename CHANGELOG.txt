@@ -1,3 +1,18 @@
+UVLink 0.1.1-dev (2026-12-28)
+  Fixes
+  * Pop-ups (like "UVLink is up to date") could not be clicked while Setup was open: fixed
+  * Window could freeze: background work no longer touches the window directly
+  * Setup no longer freezes with a Digirig: radio stops listening while Setup lists sound cards,
+    and Windows uses the plain (MME) sound driver names
+  * Serial PTT no longer gives a short key-up when the port opens; transmit has a safety stop
+  * A second copy of UVLink can no longer start, even after a crash
+  * Update button no longer says "no internet" when only test versions exist
+  * Clearer sound card messages; status line clears after an update check
+  New
+  * Audio level sets itself: answering stations report how loud you sound
+  * Quiet channel is learned automatically; no test tone or measure button
+  * Digirig port picked automatically in Setup
+
 UVLink 0.1.0-dev (2026-12-18)
   First test version.
   * MURS mode and HAM mode (2 m / 70 cm), BTech MURS-V2/V1 and UV-5R

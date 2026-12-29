@@ -27,6 +27,14 @@ HERE = Path(__file__).resolve().parent
 SPEED_NAMES = {1: "UV1", 2: "UV2", 3: "UV3"}
 
 
+def _safe_grab(w):
+    try:
+        if w.winfo_exists():
+            w.grab_set()
+    except Exception:
+        pass
+
+
 def signal_word(q):
     return "Strong" if q >= 75 else ("Fair" if q >= 45 else "Weak")
 
@@ -518,7 +526,7 @@ class App(ctk.CTk):
         d.title("Time on the air")
         d.configure(fg_color=P["bg"])
         d.transient(self)
-        d.grab_set()
+        d.after(150, lambda: _safe_grab(d))
         box = self.frame(d)
         box.pack(fill="both", expand=True, padx=16, pady=16)
         self.label(box, "This will take %s on the air" % about_time(secs), 18, True).pack(padx=20, pady=(18, 4))
@@ -733,15 +741,26 @@ class App(ctk.CTk):
                 self.popups[key].destroy()
             except Exception:
                 pass
+        # if a modal window (Setup, time on air) holds the mouse and keyboard, the pop-up must
+        # take them over while it is open, or its buttons can't be clicked
+        holder = None
+        try:
+            holder = self.grab_current()
+        except Exception:
+            holder = None
         d = ctk.CTkToplevel(self)
         d.title(title)
         d.configure(fg_color=P["bg"])
         d.attributes("-topmost", True)
         d.resizable(False, False)
+        if holder is not None:
+            try:
+                d.transient(holder)
+            except Exception:
+                pass
         box = self.frame(d)
         box.pack(fill="both", expand=True, padx=12, pady=12)
         self.label(box, text, 15, wraplength=380, justify="left").pack(padx=18, pady=(16, 6))
-        cd = None
         if countdown_to:
             cd = self.label(box, "", 14, True, color=P["accent"])
             cd.pack()
@@ -758,8 +777,18 @@ class App(ctk.CTk):
 
         def wrap(fn):
             def go():
+                try:
+                    d.grab_release()
+                except Exception:
+                    pass
                 d.destroy()
                 self.popups.pop(key, None)
+                if holder is not None:
+                    try:
+                        if holder.winfo_exists():
+                            holder.grab_set()
+                    except Exception:
+                        pass
                 if fn:
                     fn()
             return go
@@ -768,14 +797,34 @@ class App(ctk.CTk):
         self.popups[key] = d
         d.protocol("WM_DELETE_WINDOW", wrap(None))
         self._center(d)
+        if holder is not None:
+            tries = [0]
+
+            def take():
+                try:
+                    if not d.winfo_exists():
+                        return
+                    holder.grab_release()
+                    d.grab_set()
+                    d.lift()
+                    d.focus_force()
+                except Exception:
+                    tries[0] += 1
+                    if tries[0] < 20:
+                        self.after(150, take)
+            self.after(150, take)
         return d
 
     def _center(self, d):
+        """Put a small window in the middle of the main window, on screen."""
         try:
             d.update_idletasks()
-            x = self.winfo_rootx() + (self.winfo_width() - d.winfo_reqwidth()) // 2
-            y = self.winfo_rooty() + (self.winfo_height() - d.winfo_reqheight()) // 3
-            d.geometry("+%d+%d" % (max(0, x), max(0, y)))
+            w, h = d.winfo_reqwidth(), d.winfo_reqheight()
+            x = self.winfo_rootx() + (self.winfo_width() - w) // 2
+            y = self.winfo_rooty() + (self.winfo_height() - h) // 3
+            x = max(0, min(x, d.winfo_screenwidth() - w))
+            y = max(0, min(y, d.winfo_screenheight() - h))
+            d.geometry("+%d+%d" % (x, y))
         except Exception:
             pass
 
@@ -791,6 +840,11 @@ class App(ctk.CTk):
     def emit(self, kind, **kw):
         self.events.put((kind, kw))
 
+    def ui(self, fn):
+        """Run fn in the window's own thread. Background work must use this, never touch widgets
+        (or call after()) itself: on Windows that can freeze the whole window."""
+        self.events.put(("call", {"fn": fn}))
+
     def poll(self):
         try:
             for _ in range(200):
@@ -803,6 +857,12 @@ class App(ctk.CTk):
     def handle(self, kind, kw):
         P = self.P
         e = self.engine
+        if kind == "call":
+            try:
+                kw["fn"]()
+            except Exception as ex:
+                self.status_set("Error: %s" % ex, P["emerg"])
+            return
         if kind == "tx":
             if kw["on"]:
                 self.txrx.configure(text="●  Transmitting", text_color=P["tx"])
@@ -826,7 +886,7 @@ class App(ctk.CTk):
                     "body": body, "files": files, "emergency": kw.get("emergency"),
                     "signal": signal_word(kw.get("quality", 0)),
                     "form": (meta.get("form"), meta.get("values", {})) if meta.get("kind") == "form" else None}
-            self.inbox = [i for i in self.inbox if not (i.get("incomplete") and i.get("src") == kw["src"])]
+            self.inbox = [i for i in self.inbox if not (i.get("incomplete") and i.get("key") == kw.get("key"))]
             self.add_inbox(item)
             self.status_set("Message from %s" % item["from"])
         elif kind == "incomplete":
@@ -1047,16 +1107,19 @@ class App(ctk.CTk):
             return
         self.status_set("Checking for updates…")
 
+        def show(*args):
+            self.ui(lambda: (self.status_set(""), self.popup(*args)))
+
         def work():
             try:
                 info = updater.check()
             except Exception:
-                self.after(0, lambda: self.popup("upd", "Update", "Can't check for updates. No internet right now.", [("OK", None)]))
+                show("upd", "Update", "Can't check for updates. No internet right now.", [("OK", None)])
                 return
             if info is None:
-                self.after(0, lambda: self.popup("upd", "Update", "UVLink is up to date.", [("OK", None)]))
+                show("upd", "Update", "UVLink is up to date.", [("OK", None)])
             else:
-                self.after(0, lambda: self.popup("upd", "Update", "UVLink %s is ready.\nYour settings and saved messages will stay." % info["version"],
+                self.ui(lambda: self.status_set("") or self.popup("upd", "Update", "UVLink %s is ready.\nYour settings and saved messages will stay." % info["version"],
                                                  [("Update now", lambda: self.do_update(info)), ("Not now", None)]))
         threading.Thread(target=work, daemon=True).start()
 
@@ -1071,10 +1134,10 @@ class App(ctk.CTk):
                 z = updater.download(info)
             except Exception as ex:
                 msg = str(ex) if isinstance(ex, ValueError) else "The download didn't finish. Nothing was changed."
-                self.after(0, lambda: self.popup("upd", "Update", msg, [("OK", None)]))
+                self.ui(lambda: (self.status_set(""), self.popup("upd", "Update", msg, [("OK", None)])))
                 return
             updater.launch_helper(z)
-            self.after(0, self.quit_app)
+            self.ui(self.quit_app)
         threading.Thread(target=work, daemon=True).start()
 
     # ------------------------------------------------------------ limits
@@ -1137,12 +1200,15 @@ class Setup(ctk.CTkToplevel):
         self.transient(app)
         self.step = 0
         self.vals = dict(self.s)
+        app.stop_radio()                 # stop listening first: the device list must not reset a busy card
         self.ins, self.outs = audio.list_devices()
+        self.finished = False
+        self.protocol("WM_DELETE_WINDOW", self.cancel)
         self.meter_job = None
         self.box = app.frame(self)
         self.box.pack(fill="both", expand=True, padx=14, pady=14)
         self.render()
-        self.after(200, self.grab_set)
+        self.after(200, lambda: _safe_grab(self))
 
     def L(self, text, size=14, bold=False, color=None, **kw):
         return self.app.label(self.inner, text, size, bold, color, **kw)
@@ -1206,7 +1272,7 @@ class Setup(ctk.CTkToplevel):
             self.fields = {"station_name": e}
             a.label(self.name_area, "MURS mode needs a MURS-certified radio such as the BTech MURS-V2.\n"
                                     "UV-5Rs and other ham radios are not allowed on MURS channels.", 13,
-                    color=self.P["emerg"], justify="left").pack(anchor="w", pady=10)
+                    color=self.P["emerg"], justify="left", wraplength=400).pack(anchor="w", pady=10)
 
     def step1(self):
         a, P = self.app, self.P
@@ -1230,17 +1296,26 @@ class Setup(ctk.CTkToplevel):
 
     def step2(self):
         a = self.app
+        ports = audio.list_serial_ports() or ["(none found)"]
+        digirig = next((x for x in ports if "CP210" in x), None)
+        method = self.vals["ptt_method"]
+        if isinstance(method, str):
+            method = audio.PTT.METHODS.index(method) if method in audio.PTT.METHODS else 0
+        if digirig and int(method) == 0 and not self.s["setup_done"]:
+            method = 1                       # a Digirig keys the radio with RTS on its serial port
         self.L("How does the computer key the radio?").pack(anchor="w", pady=(4, 2))
         m = a.option(self.inner, audio.PTT.METHODS, width=360)
-        m.set(audio.PTT.METHODS[int(self.vals["ptt_method"])])
+        m.set(audio.PTT.METHODS[int(method)])
         m.pack(anchor="w")
         self.L("Serial port (for RTS / DTR)").pack(anchor="w", pady=(12, 2))
-        ports = audio.list_serial_ports() or ["(none found)"]
-        p = a.option(self.inner, ports, width=220)
-        if self.vals["ptt_port"] in ports:
-            p.set(self.vals["ptt_port"])
+        p = a.option(self.inner, ports, width=420)
+        cur = next((x for x in ports if audio.port_name(x) == self.vals["ptt_port"]), None)
+        if cur or digirig:
+            p.set(cur or digirig)
         p.pack(anchor="w")
-        self.L("Turn the radio's own VOX off when using a serial or USB PTT cable.", 13, color=self.P["muted"]).pack(anchor="w", pady=10)
+        self.L("Digirig: choose \"Serial port RTS\" and the Silicon Labs CP210x port.\n"
+               "Turn the radio's own VOX off when using a serial or USB PTT cable.", 13,
+               color=self.P["muted"], justify="left").pack(anchor="w", pady=10)
         self.test_msg = self.L("", 13, color=self.P["accent"])
         a.button(self.inner, "Test transmit (2 seconds)", self.test_tx, width=220).pack(anchor="w", pady=6)
         self.test_msg.pack(anchor="w")
@@ -1263,37 +1338,31 @@ class Setup(ctk.CTkToplevel):
 
         def run():
             ok = self.app.audio.play_test_tone(2.0) if self.app.audio else False
-            self.after(0, lambda: self.test_msg.configure(text="Done. Did the radio transmit?" if ok else "The test didn't play."))
+            self.app.ui(lambda: self.test_msg.configure(text="Done. Did the radio transmit?" if ok else "The test didn't play."))
         threading.Thread(target=run, daemon=True).start()
 
     def step3(self):
         a, P = self.app, self.P
-        self.L("Audio level: send a test tone and turn the level down until a second radio\n"
-               "(or an SDR) hears it clean. Too loud garbles your signal.", 13, justify="left").pack(anchor="w", pady=(4, 8))
-        sl = ctk.CTkSlider(self.inner, from_=0.05, to=1.0, number_of_steps=19, progress_color=P["accent"],
-                           button_color=P["accent2"], button_hover_color=P["accent"], fg_color=P["panel2"], width=360)
-        sl.set(float(self.vals["out_level"]))
+        self.L("UVLink sets the audio level by itself while you use it: stations that answer you\n"
+               "report how loud you sound, and UVLink adjusts in small steps. It also learns what a\n"
+               "quiet channel sounds like. Starting level:", 13, justify="left").pack(anchor="w", pady=(4, 8))
+        sl = ctk.CTkSlider(self.inner, from_=0.2, to=0.9, number_of_steps=14, progress_color=P["accent"],
+                           button_color=P["accent2"], button_hover_color=P["accent"], fg_color=P["panel2"], width=360,
+                           command=lambda v: self.lvl_lbl.configure(text="%d%%" % round(v * 100)))
+        sl.set(min(0.9, max(0.2, float(self.vals["out_level"]))))
         sl.pack(anchor="w")
+        self.lvl_lbl = self.L("%d%%" % round(sl.get() * 100), 14, True, color=P["accent"])
+        self.lvl_lbl.pack(anchor="w", pady=(2, 0))
         self.fields = {"out_level": sl}
-        self.test_msg = self.L("", 13, color=P["accent"])
-        a.button(self.inner, "Send test tone (5 seconds)", self.tone5, width=240).pack(anchor="w", pady=8)
-        self.test_msg.pack(anchor="w")
-        self.L("Receive level (radio squelch closed, channel quiet):", 13).pack(anchor="w", pady=(16, 2))
+        self.L("Keep the radio's squelch closed (normal). Receive level:", 13).pack(anchor="w", pady=(18, 2))
         self.meter = ctk.CTkProgressBar(self.inner, progress_color=P["accent"], fg_color=P["panel2"], width=360)
         self.meter.set(0)
         self.meter.pack(anchor="w")
-        a.button(self.inner, "Measure quiet channel", self.measure, width=220).pack(anchor="w", pady=8)
+        self.test_msg = self.L("", 13, color=P["accent"])
+        self.test_msg.pack(anchor="w")
+        if self.app.audio is None:
+            self._apply_temp()
         self.meter_loop()
-
-    def tone5(self):
-        self._apply_temp()
-        self.test_msg.configure(text="Sending a test tone…")
-
-        def run():
-            if self.app.audio:
-                self.app.audio.play_test_tone(5.0)
-            self.after(0, lambda: self.test_msg.configure(text="Done."))
-        threading.Thread(target=run, daemon=True).start()
 
     def meter_loop(self):
         try:
@@ -1303,13 +1372,6 @@ class Setup(ctk.CTkToplevel):
                 self.after(200, self.meter_loop)
         except Exception:
             pass
-
-    def measure(self):
-        if self.app.audio is None:
-            self._apply_temp()
-        lv = self.app.audio.recent_level(1.0) if self.app.audio else 0.0
-        self.vals["busy_level"] = round(max(0.01, lv * 3.0), 4)
-        self.test_msg.configure(text="Quiet level measured. UVLink waits whenever the channel is louder than this.")
 
     def step4(self):
         a, P = self.app, self.P
@@ -1357,13 +1419,21 @@ class Setup(ctk.CTkToplevel):
         for k in ("in_device", "out_device", "ptt_port"):
             if str(v.get(k, "")).startswith("("):
                 v[k] = ""
+        if v.get("ptt_port"):
+            v["ptt_port"] = audio.port_name(v["ptt_port"])
         if isinstance(v.get("station_name"), str):
             v["station_name"] = "".join(c for c in v["station_name"].strip() if c.isalnum() or c == "-")[:10]
         if isinstance(v.get("callsign"), str):
             v["callsign"] = v["callsign"].strip().upper()[:10]
         return v
 
+    def cancel(self):
+        self.destroy()
+        if not self.finished:
+            self.app.start_radio()
+
     def finish(self):
+        self.finished = True
         self.collect()
         v = self._clean(dict(self.vals))
         theme_changed = v.get("theme") != self.s["theme"]
@@ -1379,18 +1449,26 @@ class Setup(ctk.CTkToplevel):
         self.app.start_radio()
 
 
+_LOCK = None
+
+
 def single_instance():
-    """Only one UVLink at a time. Returns False if another copy is already open."""
-    p = settings_dir() / "running.pid"
+    """Only one UVLink at a time. Uses a local network port as the lock, so the lock is freed
+    even if UVLink is closed with Task Manager (a left-over file can't block the next start)."""
+    global _LOCK
+    import socket
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        pid = int(p.read_text().split()[0])
-        if pid != os.getpid():
-            from .update_helper import pid_alive
-            if pid_alive(pid):
-                return False
-    except (OSError, ValueError, IndexError):
-        pass
+        if sys.platform.startswith("win") and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        sock.bind(("127.0.0.1", 47791))
+        sock.listen(1)
+    except OSError:
+        sock.close()
+        return False
+    _LOCK = sock
     try:
+        p = settings_dir() / "running.pid"
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(str(os.getpid()))
     except OSError:

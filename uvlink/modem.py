@@ -505,11 +505,12 @@ _PSK_START_BITS = 32 + HDR_CODED * 8 + 4
 
 
 class Decoded:
-    __slots__ = ("header", "payload", "mode", "quality", "end", "ok_payload")
+    __slots__ = ("header", "payload", "mode", "quality", "end", "ok_payload", "level")
 
     def __init__(self, header, payload, mode, quality, end, ok_payload):
         self.header, self.payload, self.mode = header, payload, mode
         self.quality, self.end, self.ok_payload = quality, end, ok_payload
+        self.level = 0.0
 
 
 def header_payload_info(hdr):

@@ -44,6 +44,7 @@ SVC_MURS, SVC_HAM = 0, 1
 ALL = 0xFFFFFFFF
 
 DATA, NEED, DONE, ROLLCALL, CHECKIN, ROLLACK, PING, PONG, GETREQ, OFFER, PICK = range(1, 12)
+REPLY_TYPES = (NEED, DONE, CHECKIN, PONG, OFFER)     # these carry a "how you sound" report
 F_EMERG, F_LAST = 1, 2
 
 CHUNK = {1: 880, 2: 1880, 3: 3480}          # file bytes per transmission at each speed
@@ -131,11 +132,12 @@ def decode_message(blob):
 # ---------------------------------------------------------------- bookkeeping (memory only)
 
 class Heard:
-    __slots__ = ("sid", "name", "svc", "q", "qmode", "last", "count")
+    __slots__ = ("sid", "name", "svc", "q", "qmode", "last", "count", "lvl")
 
     def __init__(self, sid):
         self.sid, self.name, self.svc = sid, "", 0
         self.q, self.qmode, self.last, self.count = 0, {}, 0.0, 0
+        self.lvl = 0.0
 
 
 class Outgoing:
@@ -228,6 +230,9 @@ class Engine:
         self.tx_active = False
         self.running = True
         self.decoder = None
+        self.level_reports = {}          # station -> (time, flag) about how loud we sound to them
+        self.last_level_step = 0.0
+        self.quiet_samples = []          # receive level while nothing is on the channel (memory only)
         threading.Thread(target=self._sched_loop, daemon=True).start()
         threading.Thread(target=self._tx_loop, daemon=True).start()
         self.after(2.0, self._tick)
@@ -246,7 +251,50 @@ class Engine:
         return self.s.my_name
 
     def frame(self, ftype, dst=ALL, sess=0, aux=0, payload=b"", mode=1, flags=0):
+        if ftype in REPLY_TYPES and dst != ALL and not aux:
+            aux = self.report_for(dst)
         return Frame(ftype, self.my_id, dst, sess, aux, self.my_name, payload, mode, flags, self.svc)
+
+    # ---- automatic audio level
+    def report_for(self, sid):
+        """How the station we're answering sounds to us: (quality + 1) << 8 | loudness flag.
+        Flag: 0 unknown, 1 quieter than the others we hear, 2 about the same, 3 louder."""
+        h = self.heard.get(sid)
+        if h is None:
+            return 0
+        now = time.time()
+        others = sorted(o.lvl for o in self.heard.values()
+                        if o.sid != sid and o.lvl > 0 and now - o.last < 1800 and o.svc == self.svc)
+        flag = 0
+        if len(others) >= 2 and h.lvl > 0:
+            med = others[len(others) // 2]
+            r = h.lvl / med if med > 0 else 1.0
+            flag = 3 if r > 1.6 else (1 if r < 0.6 else 2)
+        return ((min(100, max(0, h.q)) + 1) << 8) | flag
+
+    def _got_report(self, f):
+        flag = f.aux & 0xFF
+        if not flag:
+            return
+        now = time.time()
+        self.level_reports[f.src] = (now, flag)
+        recent = [fl for t, fl in self.level_reports.values() if now - t < 600]
+        loud, quiet = recent.count(3), recent.count(1)
+        if now - self.last_level_step < 90:
+            return
+        lv = float(self.s["out_level"])
+        new = lv
+        if loud >= 2 and loud > quiet:
+            new = max(0.20, round(lv - 0.05, 2))
+        elif quiet >= 2 and quiet > loud:
+            new = min(0.90, round(lv + 0.05, 2))
+        if new != lv:
+            self.s["out_level"] = new
+            self.s.save()
+            self.audio.level = new
+            self.last_level_step = now
+            self.level_reports = {}
+            self.emit("status", text="Audio level adjusted to %d%%" % round(new * 100))
 
     # ---- At station / Network ON
     def bump_activity(self):
@@ -295,10 +343,17 @@ class Engine:
             heapq.heappush(self._txq, (item.prio, next(self._seq), item))
             self._tx_cv.notify()
 
+    def busy_threshold(self):
+        """Learned from what an empty channel sounds like on this radio (no button needed)."""
+        if len(self.quiet_samples) >= 10:
+            q = sorted(self.quiet_samples)[len(self.quiet_samples) // 10]
+            return max(0.006, q * 2.5)
+        return float(self.s["busy_level"])
+
     def channel_busy(self):
         if self.decoder is not None and self.decoder.busy():
             return True
-        return self.audio.recent_level(0.3) > float(self.s["busy_level"])
+        return self.audio.recent_level(0.3) > self.busy_threshold()
 
     def _wait_clear(self, max_wait=None):
         t0 = time.time()
@@ -404,7 +459,11 @@ class Engine:
         h.count += 1
         h.q = f.quality
         h.qmode[d.mode or 1] = f.quality
+        if getattr(d, "level", 0):
+            h.lvl = d.level if h.lvl <= 0 else 0.7 * h.lvl + 0.3 * d.level
         self.heard[f.src] = h
+        if f.dst == self.my_id and f.ftype in REPLY_TYPES and f.aux and f.svc == self.svc:
+            self._got_report(f)
         self.emit("heard")
         if f.svc != self.svc:
             return                       # other service (MURS vs HAM): never answered
@@ -529,7 +588,7 @@ class Engine:
             if self.network_on:
                 self.forward(meta, files)
             return
-        self.emit("message", meta=meta, files=files, src=inc.src, name=inc.name,
+        self.emit("message", meta=meta, files=files, src=inc.src, name=inc.name, key=(inc.src, inc.mid),
                   quality=inc.quality, mode=inc.mode, emergency=inc.emergency)
 
     def forward(self, meta, files):
@@ -608,6 +667,10 @@ class Engine:
                     self.request_missing(key, auto=True)
                 else:
                     self.emit("incomplete", key=key, name=inc.name, frac=inc.fraction())
+        if not self.tx_active and not self.audio.transmitting and not (self.decoder and self.decoder.busy()):
+            self.quiet_samples.append(self.audio.recent_level(1.0))
+            if len(self.quiet_samples) > 90:
+                del self.quiet_samples[0]
         self.emit("clock")
         if self.running:
             self.after(2.0, self._tick)

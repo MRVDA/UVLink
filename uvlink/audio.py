@@ -74,8 +74,11 @@ def resample_block(x, fs_in, fs_out):
 
 # ---------------------------------------------------------------- devices
 
+_ACTIVE_STREAMS = 0      # resetting the sound system while a stream is open can lock it up
+
+
 def refresh_devices():
-    if sd is None:
+    if sd is None or _ACTIVE_STREAMS > 0:
         return
     try:
         sd._terminate()
@@ -95,11 +98,7 @@ def list_devices():
         din, dout = sd.default.device
     except Exception:
         return [], []
-    # on Windows the same card shows up once per driver type; prefer one host API
-    pref = None
-    for i, h in enumerate(hostapis):
-        if "MME" in h["name"]:
-            pref = i
+    pref = _preferred_hostapi(hostapis)
     ins, outs = [], []
     for i, d in enumerate(devs):
         if pref is not None and d["hostapi"] != pref:
@@ -113,11 +112,23 @@ def list_devices():
     return dedup(ins), dedup(outs)
 
 
+def _preferred_hostapi(hostapis):
+    """On Windows the same sound card shows up once per driver type. UVLink always uses MME:
+    the WDM-KS driver is known to freeze programs, and the list and the opened device must match."""
+    for i, h in enumerate(hostapis):
+        if "MME" in h["name"]:
+            return i
+    return None
+
+
 def _find_device(name, kind):
     if sd is None or not name:
         return None
     try:
+        pref = _preferred_hostapi(sd.query_hostapis())
         for i, d in enumerate(sd.query_devices()):
+            if pref is not None and d["hostapi"] != pref:
+                continue
             if d["name"] == name and d["max_%s_channels" % kind] > 0:
                 return i
     except Exception:
@@ -126,11 +137,22 @@ def _find_device(name, kind):
 
 
 def list_serial_ports():
+    """-> ["COM5 · Silicon Labs CP210x USB to UART Bridge", ...]; a Digirig's port is listed first."""
     try:
         from serial.tools import list_ports
-        return [p.device for p in list_ports.comports()]
+        ports = list(list_ports.comports())
     except Exception:
         return []
+    out = []
+    for p in ports:
+        desc = (p.description or "").replace(" (%s)" % p.device, "")
+        label = "%s · %s" % (p.device, desc) if desc and desc != "n/a" else p.device
+        (out.insert(0, label) if "CP210" in desc else out.append(label))
+    return out
+
+
+def port_name(label):
+    return (label or "").split(" · ")[0].strip()
 
 
 # ---------------------------------------------------------------- PTT
@@ -151,9 +173,12 @@ class PTT:
         try:
             if self.method in (1, 2) and self.port:
                 import serial
-                self.ser = serial.Serial(self.port)
-                self.ser.rts = False
-                self.ser.dtr = False
+                ser = serial.Serial()
+                ser.port = self.port
+                ser.rts = False          # set before opening, so the radio doesn't key up on open
+                ser.dtr = False
+                ser.open()
+                self.ser = ser
             elif self.method == 3:
                 import hid
                 for d in hid.enumerate():
@@ -235,10 +260,16 @@ class AudioEngine:
                                                 blocksize=int(rate * 0.05), callback=self._in_cb)
                 self.in_stream.start()
                 self.dev_rate = rate
+                global _ACTIVE_STREAMS
+                _ACTIVE_STREAMS += 1
                 return
             except Exception as e:
                 err = str(e)
-        self.on_error("Can't open the sound card: " + err)
+        if self.in_name and din is None:
+            self.on_error("The radio's sound card isn't plugged in. Plug in the Digirig, then choose Menu > Setup.")
+        else:
+            self.on_error("Can't open the radio's sound card. Check the cable, then choose Menu > Setup.")
+        self.last_error = err
 
     def _in_cb(self, indata, frames, t, status):
         y = self.rs_in.process(indata[:, 0])
@@ -276,6 +307,16 @@ class AudioEngine:
         audio = np.asarray(audio9600, dtype=np.float32) * float(self.level)
         self.transmitting = True
         ok = True
+        limit = len(audio) / FS + 5.0
+
+        def watchdog():
+            # the sound card didn't finish in time: unkey the radio no matter what
+            self.stop_tx.set()
+            self.ptt.set(False)
+            self.on_error("The sound card stopped responding while transmitting. The radio was unkeyed.")
+        wd = threading.Timer(limit, watchdog)
+        wd.daemon = True
+        wd.start()
         try:
             self.ptt.set(True)
             time.sleep(0.05)
@@ -285,6 +326,7 @@ class AudioEngine:
                 ok = self._card_play(audio)
             time.sleep(0.08)
         finally:
+            wd.cancel()
             self.ptt.set(False)
             time.sleep(0.15)
             self.transmitting = False
@@ -409,6 +451,9 @@ class AudioEngine:
             if self.in_stream is not None:
                 self.in_stream.stop()
                 self.in_stream.close()
+                global _ACTIVE_STREAMS
+                _ACTIVE_STREAMS = max(0, _ACTIVE_STREAMS - 1)
+                self.in_stream = None
         except Exception:
             pass
         try:
@@ -474,6 +519,8 @@ class Decoder(threading.Thread):
                 continue
             if isinstance(d, modem.Decoded):
                 self.searched = max(self.searched, base + d.end)
+                seg = x[i:max(i + 1, d.end)]
+                d.level = float(np.sqrt(np.mean(seg * seg))) if len(seg) else 0.0
                 end_time = now - (end_abs - (base + d.end)) / FS
                 try:
                     self.on_frame(d, end_time)

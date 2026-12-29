@@ -4,7 +4,7 @@
 
 UVLink runs on your computer and talks through a two-way radio plugged into it. It works on **MURS**, the license-free radio service, and has a **HAM mode** for licensed amateur radio operators on 2 m and 70 cm.
 
-Version 0.1.0-dev (first test version).
+Version 0.1.1-dev (test version).
 
 ---
 
@@ -47,8 +47,8 @@ UVLink walks you through it the first time it opens (you can run it again from *
 
 1. **Your station:** choose MURS or HAM. In MURS mode, type the station name your group gave you, such as `RED-3`. In HAM mode, type your call sign.
 2. **Sound card:** pick the radio interface.
-3. **Transmit (PTT):** pick how the computer keys the radio, then click **Test transmit**. Turn the radio's own VOX **off** when you use a serial or USB PTT cable.
-4. **Audio level:** send a test tone and turn the level down until it sounds clean on another radio. **Don't skip this.** Too loud garbles your signal. Then, with the radio's squelch closed and the channel quiet, click **Measure quiet channel**.
+3. **Transmit (PTT):** pick how the computer keys the radio, then click **Test transmit**. With a **Digirig**, choose **Serial port RTS** and the **Silicon Labs CP210x** port (UVLink picks these for you when it finds a Digirig). Turn the radio's own VOX **off** when you use a serial or USB PTT cable.
+4. **Audio level:** leave the starting level at 50% unless you know better. You don't have to test anything here. While you use UVLink, stations that answer you tell it how loud you sound, and UVLink turns your level up or down in small steps by itself. It also learns what a quiet channel sounds like on its own. Keep the radio's squelch closed (normal).
 5. **Channel and theme.**
 
 ---
@@ -186,9 +186,9 @@ To try UVLink between two computers on the same home network: in **Setup › Sou
 | Problem | Try this |
 |---|---|
 | Radio doesn't transmit | Re-run the transmit test in Setup. Turn the radio's built-in VOX **off** when using a PTT cable. |
-| Others can't decode you | Re-run the audio level step. Too loud is the usual cause. |
+| Others can't decode you | Send a few messages to two or more stations so UVLink can adjust your level. If it still fails, lower the starting level in Setup › Audio level. |
 | Can't decode others | Turn the radio volume to about half. Use channel 4 or 5. |
-| UVLink never transmits ("waiting for a clear channel") | Close the radio's squelch, then Setup › Audio level › **Measure quiet channel**. |
+| UVLink never transmits ("waiting for a clear channel") | Close the radio's squelch. UVLink learns the quiet channel within a minute or two of listening. |
 | Slow transfers | Normal on weak signals. Move higher, or use a better antenna. |
 | Mac: UVLink hears nothing | Open **System Settings › Privacy & Security › Microphone** and turn on UVLink. |
 | "UVLink is already open" | Only one copy runs at a time. Look for it on the taskbar or Dock. |

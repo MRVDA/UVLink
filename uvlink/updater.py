@@ -17,6 +17,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -42,14 +43,17 @@ def _get(url, timeout=20):
 
 
 def _vtuple(v):
-    v = v.lstrip("vV").split("-")[0]
+    """'0.1.1-dev' < '0.1.1' < '0.1.2-dev'."""
+    v = v.lstrip("vV")
+    base, _, tag = v.partition("-")
     out = []
-    for p in v.split("."):
+    for p in base.split("."):
         try:
             out.append(int(p))
         except ValueError:
             out.append(0)
-    return tuple(out + [0] * (3 - len(out)))
+    out = (out + [0] * 3)[:3]
+    return tuple(out) + ((0,) if tag else (1,))
 
 
 def asset_name():
@@ -59,7 +63,12 @@ def asset_name():
 def check():
     """-> dict(version, zip_url, sums_url) if a newer release exists, None if up to date.
     Raises OSError if there's no internet."""
-    rel = json.loads(_get(API).decode("utf-8"))
+    try:
+        rel = json.loads(_get(API).decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:          # no finished release published yet: nothing to update to
+            return None
+        raise
     if rel.get("prerelease") or rel.get("draft"):
         return None
     tag = rel.get("tag_name", "")
