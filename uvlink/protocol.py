@@ -165,6 +165,9 @@ class Incoming:
         self.quality = 0
         self.mode = 1
         self.emergency = False
+        self.title = ""
+        self.answered = True             # got data since our last request for missing parts
+        self.dst_all = False
 
     def add(self, off, data):
         n = min(len(data), self.total - off)
@@ -199,6 +202,7 @@ class TxItem:
     def __init__(self, frames, prio=5, slot=False, on_sent=None, cont_gap=BURST_GAP, label=""):
         self.frames, self.prio, self.slot, self.on_sent = frames, prio, slot, on_sent
         self.cont_gap, self.label = cont_gap, label
+        self.mid = None
 
 
 # ---------------------------------------------------------------- engine
@@ -208,7 +212,7 @@ class Engine:
         self.s = settings
         self.audio = audio
         self.emit = emit                 # emit(kind, **data) -> GUI (called from worker threads)
-        self.network_on = False          # HAM only; always OFF at start
+        self.network_on = bool(settings.get("network_on", False))   # HAM only; remembered
         self.last_activity = 0.0
         self.op_transfer_end = 0.0
         self.heard = {}
@@ -253,7 +257,7 @@ class Engine:
     def frame(self, ftype, dst=ALL, sess=0, aux=0, payload=b"", mode=1, flags=0):
         if ftype in REPLY_TYPES and dst != ALL and not aux:
             aux = self.report_for(dst)
-        return Frame(ftype, self.my_id, dst, sess, aux, self.my_name, payload, mode, flags, self.svc)
+        return Frame(ftype, self.my_id, dst, sess, aux, self.my_name, payload, mode, flags, 0)   # mode is not sent
 
     # ---- automatic audio level
     def report_for(self, sid):
@@ -264,7 +268,7 @@ class Engine:
             return 0
         now = time.time()
         others = sorted(o.lvl for o in self.heard.values()
-                        if o.sid != sid and o.lvl > 0 and now - o.last < 1800 and o.svc == self.svc)
+                        if o.sid != sid and o.lvl > 0 and now - o.last < 1800)
         flag = 0
         if len(others) >= 2 and h.lvl > 0:
             med = others[len(others) // 2]
@@ -310,8 +314,8 @@ class Engine:
         return self.at_station_remaining() > 0
 
     def auto_ok(self, own=True):
-        if self.svc == SVC_HAM and self.network_on:
-            return True
+        if self.svc == SVC_HAM:
+            return bool(self.network_on)          # HAM: Network ON, or a click. No At station.
         return own and self.at_station()
 
     # ---- scheduler
@@ -391,6 +395,12 @@ class Engine:
             if i:
                 time.sleep(item.cont_gap)
                 self._wait_clear()
+            if item.mid is not None:
+                o = self.outgoing.get(item.mid)
+                if o is not None:
+                    left = sum(self.frame_seconds(f2) for f2 in item.frames[i:]) + BURST_GAP * (len(item.frames) - i - 1)
+                    self.emit("sending", mid=item.mid, part=i + 1, parts=len(item.frames), left=left,
+                              name=o.dst_name, title=o.title)
             audio = modem.build_transmission(fr.header(), fr.payload, fr.mode, float(self.s["tx_lead"]))
             self.tx_active = True
             self.emit("tx", on=True, label=item.label)
@@ -413,7 +423,7 @@ class Engine:
     def speed_for(self, dst):
         cap = max(1, min(3, int(self.s["max_speed"])))
         if dst == ALL:
-            recent = [h for h in self.heard.values() if time.time() - h.last < 600 and h.svc == self.svc]
+            recent = [h for h in self.heard.values() if time.time() - h.last < 600]
             if not recent:
                 return 1
             return min(self._speed_one(h, cap) for h in recent)
@@ -434,6 +444,17 @@ class Engine:
             m = 1
         m -= self.penalty.get(h.sid, 0)
         return max(1, min(cap, m))
+
+    def frame_seconds(self, fr):
+        return modem.airtime(len(fr.payload), fr.mode, float(self.s["tx_lead"]))
+
+    def seconds_for(self, nbytes, mode):
+        """Rough time on the air for nbytes more at this speed."""
+        if nbytes <= 0:
+            return 0.0
+        C = CHUNK[mode]
+        n = -(-nbytes // C)
+        return n * (modem.airtime(C + 40, mode, float(self.s["tx_lead"])) + BURST_GAP)
 
     def estimate(self, nbytes, dst):
         """Seconds on the air (plus gaps) to send nbytes to dst."""
@@ -462,11 +483,9 @@ class Engine:
         if getattr(d, "level", 0):
             h.lvl = d.level if h.lvl <= 0 else 0.7 * h.lvl + 0.3 * d.level
         self.heard[f.src] = h
-        if f.dst == self.my_id and f.ftype in REPLY_TYPES and f.aux and f.svc == self.svc:
+        if f.dst == self.my_id and f.ftype in REPLY_TYPES and f.aux:
             self._got_report(f)
         self.emit("heard")
-        if f.svc != self.svc:
-            return                       # other service (MURS vs HAM): never answered
         if f.dst not in (ALL, self.my_id):
             if f.ftype in (OFFER, PICK):
                 self._overheard_offer(f)
@@ -482,7 +501,7 @@ class Engine:
 
     def best_heard(self, n=6, max_age=7200):
         now = time.time()
-        c = [h for h in self.heard.values() if now - h.last < max_age and h.svc == self.svc]
+        c = [h for h in self.heard.values() if now - h.last < max_age]
         c.sort(key=lambda h: -h.q)
         return c[:n]
 
@@ -523,8 +542,10 @@ class Engine:
                 c = min(cs, off + ln - p)
                 pieces.append((p, c))
                 p += c
+        tb = (o.title or "")[:24].encode("utf-8", "ignore")[:24]
         for i, (p, c) in enumerate(pieces):
-            payload = len(o.blob).to_bytes(4, "big") + o.crc.to_bytes(4, "big") + p.to_bytes(4, "big") + o.blob[p:p + c]
+            payload = (len(o.blob).to_bytes(4, "big") + o.crc.to_bytes(4, "big") + p.to_bytes(4, "big") +
+                       bytes([len(tb)]) + tb + o.blob[p:p + c])
             flags = (F_EMERG if o.emergency else 0) | (F_LAST if i == len(pieces) - 1 else 0)
             frames.append(self.frame(DATA, o.dst, o.mid, 0, payload, o.mode, flags))
         o.state = "sending"
@@ -537,7 +558,9 @@ class Engine:
                 self.last_file_end = time.time()
             self.emit("outgoing", mid=o.mid)
 
-        self.queue(TxItem(frames, 0 if o.emergency else 5, on_sent=sent, label="Sending " + o.title))
+        it = TxItem(frames, 0 if o.emergency else 5, on_sent=sent, label="Sending " + o.title)
+        it.mid = o.mid
+        self.queue(it)
 
     def resend(self, mid, ranges):
         o = self.outgoing.get(mid)
@@ -551,6 +574,9 @@ class Engine:
         total = int.from_bytes(p[0:4], "big")
         crc = int.from_bytes(p[4:8], "big")
         off = int.from_bytes(p[8:12], "big")
+        tl = p[12] if len(p) > 12 else 0
+        title = bytes(p[13:13 + tl]).decode("utf-8", "replace")
+        data = p[13 + tl:]
         key = (f.src, f.sess)
         inc = self.incoming.get(key)
         if inc is None or inc.crc != crc or inc.total != total:
@@ -560,13 +586,18 @@ class Engine:
             self.incoming[key] = inc
         if inc.done:
             return
-        inc.add(off, p[12:])
+        inc.add(off, data)
+        inc.title = title or inc.title
+        inc.answered = True
         inc.quality, inc.mode = f.quality, f.mode
         inc.emergency = inc.emergency or bool(f.flags & F_EMERG)
         inc.dst_all = f.dst == ALL
         if f.flags & F_LAST:
             inc.got_last = True
-        self.emit("receiving", key=key, frac=inc.fraction(), name=f.name)
+        left = self.seconds_for(inc.have.count(0), inc.mode) if not inc.got_last else 0.0
+        if inc.needs_sent and inc.got_last:
+            left = self.seconds_for(inc.have.count(0), inc.mode)
+        self.emit("receiving", key=key, frac=inc.fraction(), name=f.name, title=inc.title, left=left)
         if inc.complete():
             self._finish_incoming(inc)
 
@@ -609,10 +640,12 @@ class Engine:
             return
         payload = inc.crc.to_bytes(4, "big") + b"".join(o.to_bytes(4, "big") + l.to_bytes(4, "big") for o, l in ranges)
         inc.needs_sent += 1
+        inc.answered = False
         inc.reported = False
         inc.got_last = False
         inc.last_rx = time.time()
         self.queue(TxItem([self.frame(NEED, inc.src, inc.mid, 0, payload)], label="Asking for missing parts"))
+        self.emit("need", state="asked", key=key, name=inc.name, title=inc.title)
 
     def _rx_need(self, f):
         o = self.outgoing.get(f.sess)
@@ -663,10 +696,12 @@ class Engine:
             quiet = now - inc.last_rx
             if (inc.got_last and quiet > 3.0) or quiet > 25.0:
                 inc.reported = True
+                no_answer = inc.needs_sent > 0 and not inc.answered
                 if self.auto_ok(own=True) and inc.needs_sent < 3:
                     self.request_missing(key, auto=True)
                 else:
-                    self.emit("incomplete", key=key, name=inc.name, frac=inc.fraction())
+                    self.emit("incomplete", key=key, name=inc.name, frac=inc.fraction(), title=inc.title,
+                              no_answer=no_answer)
         if not self.tx_active and not self.audio.transmitting and not (self.decoder and self.decoder.busy()):
             self.quiet_samples.append(self.audio.recent_level(1.0))
             if len(self.quiet_samples) > 90:
@@ -905,6 +940,50 @@ class Engine:
         if f.sess in self.pings:
             heard_me = f.payload[0] if f.payload else 0
             self.emit("pong", who=f.name, heard_me=heard_me, heard_them=f.quality)
+
+    # ---- kept across a restart (the messages themselves, never a record of activity)
+    def export_state(self):
+        outs = [{"mid": o.mid, "dst": o.dst, "dst_name": o.dst_name, "blob": o.blob, "mode": o.mode,
+                 "title": o.title, "has_files": o.has_files, "emergency": o.emergency,
+                 "state": o.state, "delivered": sorted(o.delivered)}
+                for o in self.outgoing.values() if o.own]
+        ins = [{"src": i.src, "mid": i.mid, "total": i.total, "crc": i.crc, "name": i.name, "buf": bytes(i.buf),
+                "have": bytes(i.have), "title": i.title, "mode": i.mode, "quality": i.quality,
+                "emergency": i.emergency, "dst_all": i.dst_all}
+               for i in self.incoming.values() if not i.done and i.have.count(1)]
+        return {"outgoing": outs, "incoming": ins}
+
+    def import_state(self, st):
+        for d in (st or {}).get("outgoing", []):
+            try:
+                o = Outgoing(d["mid"], d["dst"], d["dst_name"], d["blob"], True, d["mode"], d["title"],
+                             d["has_files"], True, d["emergency"])
+                o.state = d["state"] if d["state"] in ("sent", "waiting", "delivered") else "stopped"
+                o.delivered = set(d.get("delivered", []))
+                self.outgoing[o.mid] = o
+                if o.has_files:
+                    meta, files = decode_message(o.blob)
+                    for n, b in files:
+                        self.holdings.setdefault(n.lower(), (b, True))
+            except Exception:
+                pass
+        for d in (st or {}).get("incoming", []):
+            try:
+                i = Incoming(d["src"], d["mid"], d["total"], d["crc"], d["name"])
+                i.buf, i.have = bytearray(d["buf"]), bytearray(d["have"])
+                i.title, i.mode, i.quality = d["title"], d["mode"], d["quality"]
+                i.emergency, i.dst_all = d["emergency"], d["dst_all"]
+                i.reported = True                      # already shown as incomplete
+                i.last_rx = 0.0
+                self.incoming[(i.src, i.mid)] = i
+            except Exception:
+                pass
+
+    def forget_outgoing(self, mid):
+        self.outgoing.pop(mid, None)
+
+    def forget_incoming(self, key):
+        self.incoming.pop(tuple(key), None)
 
     def close(self):
         self.running = False

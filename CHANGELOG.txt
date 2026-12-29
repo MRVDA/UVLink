@@ -1,3 +1,23 @@
+UVLink 0.1.2-dev (2026-12-29)
+  New
+  * Inbox tab shows unread count, e.g. "Inbox (2)", and stays lit until opened
+  * Progress bar at the top: who, which file, percent, time left (receiving and sending)
+  * Stations heard in the last 10 minutes along the top, with signal dots; "With: RED-3"
+  * Pictures show right in the Inbox; click to see bigger
+  * Inbox and Sent messages stay after UVLink closes, until you click Delete or Delete all
+  * Unfinished transfers stay too: "Ask for missing parts" still works after a restart
+  * "Asked for missing parts · waiting" and "No answer" notices
+  * Update button at the top; checks at start and every 8 hours, asks before installing
+  * Digirig found by its USB ID at every start: right COM port, Serial port RTS
+  * Network ON is remembered
+  * Closing Setup with the X keeps what you set
+  Changed
+  * Cooldown between files removed
+  * Largest file to send defaults to 20 KB (10 KB settings raised to 20 once)
+  * At station is now MURS mode only; HAM mode uses Network ON or a click
+  * The mode (MURS/HAM) is no longer sent on the air. Every station must update:
+    0.1.2 does not talk to 0.1.0 or 0.1.1
+
 UVLink 0.1.1-dev (2026-12-28)
   Fixes
   * Pop-ups (like "UVLink is up to date") could not be clicked while Setup was open: fixed

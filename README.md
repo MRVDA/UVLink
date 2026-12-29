@@ -4,7 +4,7 @@
 
 UVLink runs on your computer and talks through a two-way radio plugged into it. It works on **MURS**, the license-free radio service, and has a **HAM mode** for licensed amateur radio operators on 2 m and 70 cm.
 
-Version 0.1.1-dev (test version).
+Version 0.1.2-dev (test version).
 
 ---
 
@@ -35,7 +35,7 @@ The first install needs the internet once, to download Python (about 30 MB). Eve
 
 **Linux:** run `./install_linux.sh` in the UVLink folder.
 
-**Updating:** click **Menu › Update**. UVLink downloads the new version, closes, installs it and opens again. Your settings and saved messages stay.
+**Updating:** click **Update** at the top of the window. UVLink downloads the new version, closes, installs it and opens again. Your settings and messages stay. UVLink also checks for a new version when it starts and every 8 hours (over the internet, never the radio). When one is ready, the button says **Update ready** and UVLink asks first. Nothing installs until you click **Update now**.
 
 **Removing:** double-click **Uninstall UVLink**.
 
@@ -47,7 +47,7 @@ UVLink walks you through it the first time it opens (you can run it again from *
 
 1. **Your station:** choose MURS or HAM. In MURS mode, type the station name your group gave you, such as `RED-3`. In HAM mode, type your call sign.
 2. **Sound card:** pick the radio interface.
-3. **Transmit (PTT):** pick how the computer keys the radio, then click **Test transmit**. With a **Digirig**, choose **Serial port RTS** and the **Silicon Labs CP210x** port (UVLink picks these for you when it finds a Digirig). Turn the radio's own VOX **off** when you use a serial or USB PTT cable.
+3. **Transmit (PTT):** pick how the computer keys the radio, then click **Test transmit**. With a **Digirig**, use **Serial port RTS**. UVLink finds the Digirig by itself every time it starts, even if Windows gives it a different COM number, and sets it up for you. Turn the radio's own VOX **off** when you use a serial or USB PTT cable.
 4. **Audio level:** leave the starting level at 50% unless you know better. You don't have to test anything here. While you use UVLink, stations that answer you tell it how loud you sound, and UVLink turns your level up or down in small steps by itself. It also learns what a quiet channel sounds like on its own. Keep the radio's squelch closed (normal).
 5. **Channel and theme.**
 
@@ -71,15 +71,17 @@ When UVLink tells you to change channels, set that **channel number** on your ra
 
 - **Send a message:** on **Send**, pick a station (or **All stations**), type your message and click **Send**.
 - **Send a photo or file:** click **Attach**. Photos are shrunk automatically: pick **Small**, **Medium** or **Large**. Before anything with a file is sent, UVLink shows how long it will take on the air. Click **Send** or **Cancel**.
-- **Missing parts:** if part of a transfer didn't come through, it shows in the Inbox. Click **Ask for missing parts** and the sender's station sends only what's missing.
+- **Inbox and Sent:** new messages show as **Inbox (2)** until you open them. Pictures show right in the message; click one to see it bigger. Switch to **Sent** to see what you sent. Messages stay, even after UVLink closes, until you click **Delete** (or **Delete all**).
+- **While a transfer runs**, a bar at the top shows who it's with, the file, how far along it is and about how long is left.
+- **Missing parts:** if part of a transfer didn't come through, it shows in the Inbox. Click **Ask for missing parts** and the sender's station sends only what's missing. If the other station doesn't answer, UVLink tells you.
 - **Roll call:** on **Net / Roll call**, net control clicks **Roll call**. Everyone else clicks **Check in** when it pops up.
 - **Who hears me?:** asks the other stations to answer, so you can see who hears you.
 - **Get file:** type the file name and click **Get**. A station that has it offers it, and UVLink fetches it from one station.
 - **Forms:** on **Forms**, fill one in and click **Send form**.
-- **Stations heard:** shows who you're receiving and how well.
+- **Stations heard:** shows who you're receiving and how well. The stations heard in the last 10 minutes also show along the top, with a dot for how strong they are.
 - **STOP:** the big red button stops transmitting immediately.
 
-### At station
+### At station (MURS mode only)
 
 The badge at the top shows **At station** with a countdown while you're using UVLink. It turns on by itself when you click, type or load files in UVLink. After 5 minutes with no activity, a small window asks **I'm still here**. One click keeps it on.
 
@@ -110,8 +112,8 @@ Versions not downloaded from github.com/MRVDA/UVLink may have been changed by ot
 ### Network ON / OFF (HAM mode only)
 
 - **Network ON** means UVLink **sends, answers and relays file transfers automatically**, without asking you. It does **not** mean you're on the air or listening on a frequency.
-- **Network OFF** means nothing transmits unless you click (At station works the same as in MURS mode).
-- Network ON always starts **OFF** when UVLink opens.
+- **Network OFF** means nothing transmits unless you click. There is no At station in HAM mode.
+- UVLink remembers the switch: if Network ON was on when you closed UVLink, it's on when you open it.
 
 ---
 
@@ -133,15 +135,14 @@ If a radio can't pass the faster speeds, set **Menu › Settings and limits › 
 
 These apply only to what **you send**. Receiving has no limits.
 
-- Largest file to send: 10 KB (up to 30 KB)
+- Largest file to send: 20 KB (up to 30 KB). A Large photo is about 20 KB.
 - Longest time per transfer: 5 minutes
-- Cooldown between files: 5 minutes
 
 ---
 
 ## Where your things are saved
 
-UVLink saves something only when **you** click **Save**. It all goes in **Documents › UVLink**:
+Your Inbox and Sent messages stay inside UVLink until you delete them. To keep a copy as a normal file, click **Save**. It goes in **Documents › UVLink**:
 
 | Folder | What's in it |
 |---|---|
@@ -158,10 +159,10 @@ Everything opens with a double-click. **Menu › Open saved files folder** takes
 
 **UVLink keeps no logs.**
 
-- No message history, transfer history or record of stations heard is saved.
-- **Stations heard** and the Inbox clear when UVLink closes.
+- No record of activity is kept: no times, no list of stations heard, no record of what was sent on the air or when.
+- **Stations heard** clears when UVLink closes.
+- Your messages and files stay until you delete them.
 - Photos have their hidden details (location, date, phone model) removed before sending.
-- The only file UVLink keeps is its settings: sound card, station name, frequencies, theme.
 
 ---
 

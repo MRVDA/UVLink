@@ -8,4 +8,4 @@
 # PARTICULAR PURPOSE. See the GNU General Public License (LICENSE file) for details.
 """UVLink: messages, forms, photos and small files over MURS and 2 m / 70 cm FM radios."""
 
-__version__ = "0.1.1-dev"
+__version__ = "0.1.2-dev"

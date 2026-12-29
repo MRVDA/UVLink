@@ -19,7 +19,7 @@ from tkinter import filedialog
 
 import customtkinter as ctk
 
-from . import __version__, audio, forms, modem, photos, protocol, themes, updater
+from . import store, __version__, audio, forms, modem, photos, protocol, themes, updater
 from .settings import (MURS_CHANNELS, Settings, documents_dir, ensure_folders, next_numbered, settings_dir,
                        unique_path)
 
@@ -33,6 +33,10 @@ def _safe_grab(w):
             w.grab_set()
     except Exception:
         pass
+
+
+def looks_digirig(*names):
+    return any(audio.looks_like_digirig_audio(n) for n in names)
 
 
 def signal_word(q):
@@ -60,6 +64,31 @@ def about_time(sec):
     return "about %d minute%s" % (max(1, round(m)), "" if round(m) == 1 else "s")
 
 
+PICTURE_EXT = (".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp")
+
+
+def is_picture(name):
+    return str(name).lower().endswith(PICTURE_EXT)
+
+
+def picture(data, max_w, max_h):
+    """CTkImage of a picture in memory, made to fit; None if it can't be read. Nothing is written to disk."""
+    try:
+        import io
+        from PIL import Image
+        im = Image.open(io.BytesIO(data))
+        im.load()
+        im = im.convert("RGB")
+        r = min(max_w / im.width, max_h / im.height, 1.0 if max_w < 600 else 4.0)
+        size = (max(1, int(im.width * r)), max(1, int(im.height * r)))
+        return ctk.CTkImage(light_image=im, dark_image=im, size=size)
+    except Exception:
+        return None
+
+
+TABS = ["Inbox", "Send", "Net / Roll call", "Stations heard", "Forms"]
+
+
 class App(ctk.CTk):
     def __init__(self):
         ctk.set_appearance_mode("dark")
@@ -77,7 +106,18 @@ class App(ctk.CTk):
         except Exception:
             pass
         self.events = queue.Queue()
-        self.inbox = []            # memory only
+        kept = store.load()        # messages kept until the user deletes them (no activity record)
+        self.inbox = list(kept.get("inbox", []))
+        self.sent = list(kept.get("sent", []))
+        self.kept_transfers = kept.get("transfers")
+        self.next_id = int(kept.get("next_id", 1))
+        for it in self.inbox + self.sent:
+            if isinstance(it.get("key"), list):
+                it["key"] = tuple(it["key"])
+        self.box_view = "Inbox"
+        self.xfer = None           # what the progress bar shows: dict or None
+        self.update_info = None
+        self.update_told = set()
         self.checkins = []
         self.pongs = []
         self.attachments = []      # (name, bytes, source path or None, is_photo)
@@ -98,6 +138,7 @@ class App(ctk.CTk):
         self.build()
         self.after(150, self.poll)
         self.after(1000, self.tick)
+        self.after(20000, self.auto_update_check)      # at start, then every 8 hours
         if not self.s["setup_done"]:
             self.after(300, self.open_setup)
         else:
@@ -164,6 +205,10 @@ class App(ctk.CTk):
                                         font=self.font(13))
         self.menu_btn = self.button(top, "Menu", self.open_menu, width=90, height=32)
         self.menu_btn.pack(side="right", padx=4)
+        self.update_btn = self.button(top, "Update", self.update_clicked, width=90, height=32)
+        self.update_btn.pack(side="right", padx=4)
+        if self.update_info:
+            self.update_btn.configure(text="Update ready", fg_color=P["accent"], text_color=P["on_accent"])
         self.txrx = self.label(top, "  Receiving", 13, fg_color=P["panel"], corner_radius=14, padx=12)
         self.txrx.pack(side="right", padx=4)
 
@@ -175,13 +220,28 @@ class App(ctk.CTk):
         self.chan_menu = self.option(self.banner, [], self.change_channel, width=230)
         self.chan_menu.pack(side="right", padx=10, pady=6)
 
-        tabs = ["Inbox", "Send", "Net / Roll call", "Stations heard", "Forms"]
+        strip = ctk.CTkFrame(self, fg_color="transparent")
+        strip.pack(fill="x", padx=16, pady=(0, 2))
+        self.with_label = self.label(strip, "", 13, True, color=P["accent"])
+        self.with_label.pack(side="right", padx=4)
+        self.strip_box = ctk.CTkFrame(strip, fg_color="transparent")
+        self.strip_box.pack(side="left", fill="x", expand=True)
+        self.prog = ctk.CTkFrame(self, fg_color=P["panel"], corner_radius=12)
+        self.prog_text = self.label(self.prog, "", 14, True, anchor="w")
+        self.prog_text.pack(side="left", padx=12, pady=8)
+        self.prog_bar = ctk.CTkProgressBar(self.prog, progress_color=P["accent"], fg_color=P["panel2"], height=12,
+                                           corner_radius=6)
+        self.prog_bar.pack(side="right", fill="x", expand=True, padx=12, pady=8)
+        self.prog_anchor = strip
+
+        tabs = [self.tab_label(t) for t in TABS]
         self.tabbar = ctk.CTkSegmentedButton(self, values=tabs, command=self.show_tab, font=self.font(14),
                                              fg_color=P["panel"], selected_color=P["accent"],
                                              selected_hover_color=P["accent2"], unselected_color=P["panel"],
                                              unselected_hover_color=P["panel2"], text_color=P["text"],
                                              corner_radius=12, height=36)
         self.tabbar.pack(fill="x", padx=16, pady=6)
+        self.prog_before = self.tabbar
         self.body = ctk.CTkFrame(self, fg_color="transparent")
         self.body.pack(fill="both", expand=True, padx=16, pady=6)
 
@@ -191,8 +251,82 @@ class App(ctk.CTk):
         self.status.pack(side="left", fill="x", expand=True)
         self.button(bottom, "STOP", self.stop, kind="stop", width=140, height=44).pack(side="right")
         self.refresh_header()
-        self.tabbar.set(self.tab)
+        self.tabbar.set(self.tab_label(self.tab))
         self.show_tab(self.tab)
+        self.refresh_strip()
+        self.refresh_progress()
+
+    # ------------------------------------------------------------ tabs, unread count
+    def unread(self):
+        return sum(1 for i in self.inbox if i.get("unread"))
+
+    def tab_label(self, name):
+        n = self.unread() if name == "Inbox" else 0
+        return "Inbox (%d)" % n if n else name
+
+    def refresh_tabs(self):
+        try:
+            vals = [self.tab_label(t) for t in TABS]
+            self.tabbar.configure(values=vals)
+            self.tabbar.set(self.tab_label(self.tab))
+            P = self.P
+            b = self.tabbar._buttons_dict.get(self.tab_label("Inbox"))
+            if b is not None and self.tab != "Inbox":
+                lit = self.unread() > 0
+                b.configure(fg_color=P["accent2"] if lit else P["panel"],
+                            text_color=P["on_accent"] if lit else P["text"])
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------ stations strip, "With:", progress bar
+    def refresh_strip(self):
+        P = self.P
+        try:
+            for w in self.strip_box.winfo_children():
+                w.destroy()
+        except Exception:
+            return
+        now = time.time()
+        hl = [h for h in (self.engine.heard_list() if self.engine else []) if now - h.last < 600 and h.name][:12]
+        if not hl:
+            self.label(self.strip_box, "No stations heard in the last 10 minutes", 13, color=P["muted"]).pack(side="left", padx=4)
+        for h in hl:
+            dot = P["accent"] if h.q >= 75 else (P["warn_border"] if h.q >= 45 else P["emerg"])
+            pill = ctk.CTkFrame(self.strip_box, fg_color=P["panel"], corner_radius=12)
+            pill.pack(side="left", padx=3)
+            self.label(pill, "●", 13, color=dot).pack(side="left", padx=(10, 4), pady=3)
+            self.label(pill, h.name, 13).pack(side="left", padx=(0, 10), pady=3)
+
+    def set_progress(self, **x):
+        x["t"] = time.time()
+        self.xfer = x
+        self.refresh_progress()
+
+    def clear_progress(self, key=None):
+        if self.xfer is not None and (key is None or self.xfer.get("key") == key):
+            self.xfer = None
+            self.refresh_progress()
+
+    def refresh_progress(self):
+        x = self.xfer
+        try:
+            if x is None:
+                self.prog.pack_forget()
+                self.with_label.configure(text="")
+                return
+            if not self.prog.winfo_ismapped():
+                self.prog.pack(fill="x", padx=16, pady=(2, 4), before=self.prog_before)
+            self.prog_text.configure(text=x["text"])
+            if x.get("frac") is None:
+                self.prog_bar.configure(mode="indeterminate")
+                self.prog_bar.start()
+            else:
+                self.prog_bar.stop()
+                self.prog_bar.configure(mode="determinate")
+                self.prog_bar.set(max(0.0, min(1.0, x["frac"])))
+            self.with_label.configure(text="With: %s" % x["who"] if x.get("who") else "")
+        except Exception:
+            pass
 
     def refresh_header(self):
         P = self.P
@@ -225,8 +359,11 @@ class App(ctk.CTk):
         if self.engine is None:
             self.station_badge.configure(text="Not at station")
             return
-        if self.s["mode"] == "HAM" and self.engine.network_on:
-            self.station_badge.configure(text="Network ON · automatic", text_color=P["accent"])
+        if self.s["mode"] == "HAM":
+            if self.engine.network_on:
+                self.station_badge.configure(text="Network ON · automatic", text_color=P["accent"])
+            else:
+                self.station_badge.configure(text="Network OFF · answers need a click", text_color=P["muted"])
             return
         rem = self.engine.at_station_remaining()
         if rem > 0:
@@ -235,75 +372,201 @@ class App(ctk.CTk):
             self.station_badge.configure(text="Not at station", text_color=P["muted"])
 
     def show_tab(self, name):
+        name = name.split(" (")[0]
         self.tab = name
+        self.after_idle(self.refresh_tabs)
         for w in self.body.winfo_children():
             w.destroy()
         {"Inbox": self.tab_inbox, "Send": self.tab_send, "Net / Roll call": self.tab_net,
          "Stations heard": self.tab_heard, "Forms": self.tab_forms}[name]()
 
-    # ------------------------------------------------------------ Inbox
+    # ------------------------------------------------------------ Inbox (and Sent)
     def tab_inbox(self):
         P = self.P
         grid = ctk.CTkFrame(self.body, fg_color="transparent")
         grid.pack(fill="both", expand=True)
         grid.columnconfigure(0, weight=2, uniform="c")
         grid.columnconfigure(1, weight=3, uniform="c")
-        grid.rowconfigure(0, weight=1)
+        grid.rowconfigure(1, weight=1)
+        bar = ctk.CTkFrame(grid, fg_color="transparent")
+        bar.grid(row=0, column=0, sticky="ew", padx=(0, 6), pady=(0, 6))
+        view = ctk.CTkSegmentedButton(bar, values=["Inbox", "Sent"], command=self.set_box_view, font=self.font(13),
+                                      fg_color=P["panel"], selected_color=P["accent"], selected_hover_color=P["accent2"],
+                                      unselected_color=P["panel"], unselected_hover_color=P["panel2"],
+                                      text_color=P["text"], corner_radius=10, height=30)
+        view.set(self.box_view)
+        view.pack(side="left")
+        items = self.inbox if self.box_view == "Inbox" else self.sent
+        if items:
+            self.button(bar, "Delete all", self.delete_all, width=100, height=30).pack(side="right")
         left = ctk.CTkScrollableFrame(grid, fg_color=P["panel"], corner_radius=14, scrollbar_button_color=P["panel2"])
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        left.grid(row=1, column=0, sticky="nsew", padx=(0, 6))
         right = self.frame(grid)
-        right.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
-        if not self.inbox:
-            self.label(left, "Nothing received yet.\nMessages show up here as they arrive.", 14,
-                       color=P["muted"]).pack(pady=30, padx=10)
-        for item in reversed(self.inbox):
+        right.grid(row=0, column=1, rowspan=2, sticky="nsew", padx=(6, 0))
+        if not items:
+            self.label(left, "Nothing received yet.\nMessages show up here as they arrive." if self.box_view == "Inbox"
+                       else "Nothing sent yet.", 14, color=P["muted"]).pack(pady=30, padx=10)
+        for item in reversed(items):
             sel = item is self.selected_inbox
             card = ctk.CTkFrame(left, fg_color=P["panel2"] if sel else P["panel"], corner_radius=10,
                                 border_width=2 if item.get("emergency") else 0, border_color=P["emerg"])
             card.pack(fill="x", padx=6, pady=3)
             head = ctk.CTkFrame(card, fg_color="transparent")
             head.pack(fill="x", padx=10, pady=(6, 0))
-            self.label(head, item["from"], 14, True, color=P["accent"]).pack(side="left")
-            self.label(head, item.get("signal", ""), 12, color=P["accent2"]).pack(side="right")
-            self.label(card, item["title"][:48], 13, anchor="w").pack(fill="x", padx=10, pady=(0, 6))
+            who = item["from"] if self.box_view == "Inbox" else "To " + item.get("to", "?")
+            self.label(head, ("● " if item.get("unread") else "") + who, 14, True, color=P["accent"]).pack(side="left")
+            right_txt = item.get("signal", "") if self.box_view == "Inbox" else self.sent_state(item)
+            self.label(head, right_txt, 12, color=P["accent2"]).pack(side="right")
+            pic = "  · photo" if any(is_picture(n) for n, _ in item.get("files", [])) else ""
+            self.label(card, item["title"][:46] + pic, 13, True if item.get("unread") else False, anchor="w").pack(fill="x", padx=10, pady=(0, 6))
             for w in (card, head) + tuple(card.winfo_children()) + tuple(head.winfo_children()):
                 w.bind("<Button-1>", lambda e, it=item: self.select_inbox(it))
-        it = self.selected_inbox
+        it = self.selected_inbox if self.selected_inbox in items else None
         if it is None:
             self.label(right, "Pick a message on the left.", 14, color=P["muted"]).pack(pady=40)
             return
-        self.label(right, "From %s" % it["from"], 16, True, color=P["accent"], anchor="w").pack(fill="x", padx=14, pady=(12, 2))
+        if self.box_view == "Inbox":
+            self.label(right, "From %s" % it["from"], 16, True, color=P["accent"], anchor="w").pack(fill="x", padx=14, pady=(12, 2))
+        else:
+            self.label(right, "To %s · %s" % (it.get("to", "?"), self.sent_state(it)), 16, True, color=P["accent"],
+                       anchor="w").pack(fill="x", padx=14, pady=(12, 2))
         if it.get("emergency"):
             self.label(right, "EMERGENCY", 14, True, color=P["emerg"], anchor="w").pack(fill="x", padx=14)
         self.label(right, it["title"], 14, anchor="w").pack(fill="x", padx=14)
-        tb = self.textbox(right, 260)
-        tb.pack(fill="both", expand=True, padx=14, pady=8)
-        tb.insert("1.0", it.get("body", ""))
-        tb.configure(state="disabled")
         row = ctk.CTkFrame(right, fg_color="transparent")
-        row.pack(fill="x", padx=14, pady=(0, 12))
+        row.pack(fill="x", padx=14, pady=(8, 0))
         if it.get("incomplete"):
             self.button(row, "Ask for missing parts", lambda: self.ask_missing(it), kind="accent", width=200).pack(side="left", padx=(0, 8))
         else:
-            self.button(row, "Save", lambda: self.save_item(it), kind="accent").pack(side="left", padx=(0, 8))
-            if it.get("src"):
-                self.button(row, "Reply", lambda: self.reply(it)).pack(side="left", padx=8)
+            self.button(row, "Save", lambda: self.save_item(it), kind="accent", width=90).pack(side="left", padx=(0, 8))
+            if self.box_view == "Inbox" and it.get("src"):
+                self.button(row, "Reply", lambda: self.reply(it), width=90).pack(side="left", padx=4)
             if it.get("relay"):
-                self.button(row, "Forward", lambda: self.forward(it)).pack(side="left", padx=8)
+                self.button(row, "Forward", lambda: self.forward(it), width=90).pack(side="left", padx=4)
+            if self.box_view == "Sent" and self.engine and it.get("mid") in self.engine.outgoing:
+                self.button(row, "Send again", lambda: self.send_again(it), width=110).pack(side="left", padx=4)
+        self.button(row, "Delete", lambda: self.delete_item(it), width=90).pack(side="right")
         if it.get("saved"):
-            self.label(row, "Saved to Documents › UVLink", 13, color=P["muted"]).pack(side="left", padx=10)
+            self.label(right, "Saved to Documents › UVLink", 13, color=P["muted"], anchor="w").pack(fill="x", padx=14, pady=(4, 0))
+        pics = [(n, d) for n, d in it.get("files", []) if is_picture(n)]
+        tb = self.textbox(right, 90 if pics else 260)
+        tb.pack(fill="both", expand=not pics, padx=14, pady=8)
+        tb.insert("1.0", it.get("body", ""))
+        tb.configure(state="disabled")
+        if pics:
+            strip = ctk.CTkFrame(right, fg_color="transparent")
+            strip.pack(fill="x", padx=14)
+            h = 200 if len(pics) == 1 else 130
+            for n, d in pics[:3]:
+                img = picture(d, 360 if len(pics) == 1 else 180, h)
+                if img is None:
+                    continue
+                lab = ctk.CTkLabel(strip, text="", image=img, cursor="hand2")
+                lab.pack(side="left", padx=(0, 8), anchor="nw")
+                lab.bind("<Button-1>", lambda e, n=n, d=d: self.view_picture(n, d))
+            self.label(right, "Click the picture to see it bigger.", 12, color=P["muted"], anchor="w").pack(fill="x", padx=14, pady=(4, 10))
+
+    def set_box_view(self, v):
+        self.box_view = v
+        self.selected_inbox = None
+        self.show_tab("Inbox")
+
+    def sent_state(self, it):
+        o = self.engine.outgoing.get(it.get("mid")) if self.engine else None
+        st = o.state if o else it.get("state", "sent")
+        if o is not None:
+            it["state"] = o.state
+        return {"queued": "Waiting for a clear channel", "sending": "Sending", "sent": "Sent to everyone",
+                "waiting": "Sent", "delivered": "Delivered", "stopped": "Didn't finish"}.get(st, "Sent")
 
     def select_inbox(self, it):
         self.selected_inbox = it
-        if it.get("incomplete") and self.engine:
-            pass
+        if it.get("unread"):
+            it["unread"] = False
+            self.persist()
         self.show_tab("Inbox")
 
+    def view_picture(self, name, data):
+        P = self.P
+        d = ctk.CTkToplevel(self)
+        d.title(name)
+        d.configure(fg_color=P["bg"])
+        d.transient(self)
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        img = picture(data, int(sw * 0.8), int(sh * 0.8))
+        if img is None:
+            d.destroy()
+            return
+        lab = ctk.CTkLabel(d, text="", image=img)
+        lab.pack(padx=10, pady=10)
+        lab.bind("<Button-1>", lambda e: d.destroy())
+        d.bind("<Escape>", lambda e: d.destroy())
+        d._img = img
+        self._center(d)
+        d.after(100, d.focus_force)
+
+    def delete_item(self, it):
+        if it in self.inbox:
+            self.inbox.remove(it)
+            if it.get("incomplete") and self.engine and it.get("key"):
+                self.engine.forget_incoming(it["key"])
+        if it in self.sent:
+            self.sent.remove(it)
+            if self.engine and it.get("mid") is not None:
+                self.engine.forget_outgoing(it["mid"])
+        if self.selected_inbox is it:
+            self.selected_inbox = None
+        self.persist()
+        self.refresh_tabs()
+        self.show_tab("Inbox")
+
+    def delete_all(self):
+        which = self.box_view
+        n = len(self.inbox if which == "Inbox" else self.sent)
+
+        def go():
+            for it in list(self.inbox if which == "Inbox" else self.sent):
+                self.delete_item(it)
+            self.status_set("Deleted %d message%s." % (n, "" if n == 1 else "s"))
+        self.popup("delall", "Delete all", "Delete all %d message%s in %s?\nThis can't be undone." %
+                   (n, "" if n == 1 else "s", which), [("Delete all", go), ("Cancel", None)])
+
+    def send_again(self, it):
+        if self.engine and it.get("mid") in self.engine.outgoing:
+            o = self.engine.outgoing[it["mid"]]
+            self.engine.resend(o.mid, [(0, len(o.blob))])
+            self.status_set("Sending again to %s…" % o.dst_name)
+
+    def new_id(self):
+        self.next_id += 1
+        return self.next_id
+
+    def persist(self, soon=True):
+        """Keep the Inbox and Sent messages (and unfinished transfers) for next time."""
+        if soon:
+            if getattr(self, "_persist_job", None):
+                return
+            self._persist_job = self.after(1500, lambda: self.persist(False))
+            return
+        self._persist_job = None
+        tr = self.engine.export_state() if self.engine else self.kept_transfers
+        if self.engine:
+            ids = {i.get("mid") for i in self.sent}
+            tr["outgoing"] = [o for o in tr["outgoing"] if o["mid"] in ids]
+            keys = {i.get("key") for i in self.inbox if i.get("incomplete")}
+            tr["incoming"] = [d for d in tr["incoming"] if (d["src"], d["mid"]) in keys]
+        self.kept_transfers = tr
+        store.save({"inbox": self.inbox, "sent": self.sent, "transfers": tr, "next_id": self.next_id})
+
     def add_inbox(self, item):
+        item.setdefault("id", self.new_id())
+        item["unread"] = True
         self.inbox.append(item)
         self.selected_inbox = self.selected_inbox or item
         if self.tab == "Inbox":
             self.show_tab("Inbox")
+        self.refresh_tabs()
+        self.persist()
         try:
             self.bell()
         except Exception:
@@ -353,7 +616,7 @@ class App(ctk.CTk):
         out = [("All stations", protocol.ALL)]
         if self.engine:
             for h in self.engine.heard_list():
-                if h.svc == self.engine.svc and h.name:
+                if h.name:
                     out.append((h.name, h.sid))
         return out
 
@@ -500,12 +763,22 @@ class App(ctk.CTk):
             go()
 
     def _do_send(self, dst, name, meta, att, emerg, via):
-        self.engine.send_message(dst, name, meta, att, emergency=emerg, via=via)
-        self.msgbox.delete("1.0", "end")
-        self.subject.delete(0, "end")
+        o = self.engine.send_message(dst, name, meta, att, emergency=emerg, via=via)
+        body = meta.get("text", "")
+        if att:
+            body += "\n\nAttached: " + ", ".join("%s (%.1f KB)" % (n, len(b) / 1024.0) for n, b in att)
+        self.sent.append({"id": self.new_id(), "to": name, "title": o.title, "body": body, "files": list(att),
+                          "mid": o.mid, "state": o.state, "emergency": emerg, "from": self.s.my_name,
+                          "form": (meta.get("form"), meta.get("values", {})) if meta.get("kind") == "form" else None})
+        self.persist()
         self.attachments = []
         self.reply_to = None
-        self.refresh_attachments()
+        try:
+            self.msgbox.delete("1.0", "end")
+            self.subject.delete(0, "end")
+            self.refresh_attachments()
+        except Exception:
+            pass                             # the Send screen isn't showing
         self.status_set("Sending to %s…" % name)
 
     def time_dialog(self, dst, name, meta, att, go):
@@ -521,7 +794,6 @@ class App(ctk.CTk):
             why = "station not heard yet"
         too_big = len(blob) > int(self.s["max_file_kb"]) * 1024
         too_long = secs > float(self.s["max_minutes"]) * 60
-        cool = float(self.s["cooldown_min"]) * 60 - (time.time() - self.engine.last_file_end)
         d = ctk.CTkToplevel(self)
         d.title("Time on the air")
         d.configure(fg_color=P["bg"])
@@ -539,9 +811,6 @@ class App(ctk.CTk):
             blocked = True
         if too_long:
             self.label(box, "Too long: the limit is %d minutes." % int(self.s["max_minutes"]), 14, True, color=P["emerg"]).pack(pady=2)
-            blocked = True
-        if cool > 0 and not blocked:
-            self.label(box, "Cooldown: you can send another file in %s." % mmss(cool), 14, True, color=P["emerg"]).pack(pady=2)
             blocked = True
         if blocked and any(p for _, _, _, p in self.attachments):
             self.label(box, "Tip: choose a smaller photo size on the Send screen.", 13, color=P["muted"]).pack()
@@ -633,7 +902,7 @@ class App(ctk.CTk):
         f.pack(fill="both", expand=True)
         hdr = ctk.CTkFrame(f, fg_color="transparent")
         hdr.pack(fill="x", padx=8, pady=(8, 2))
-        for t, w in (("Station", 220), ("Signal", 120), ("Speed", 100), ("Last heard", 140), ("Service", 100)):
+        for t, w in (("Station", 220), ("Signal", 120), ("Speed", 100), ("Last heard", 140)):
             self.label(hdr, t, 13, True, color=P["accent2"], width=w, anchor="w").pack(side="left")
         hl = self.engine.heard_list() if self.engine else []
         if not hl:
@@ -643,7 +912,7 @@ class App(ctk.CTk):
             row.pack(fill="x", padx=6, pady=3)
             sp = SPEED_NAMES[self.engine._speed_one(h, int(self.s["max_speed"]))]
             for t, w, c in ((h.name or "?", 220, P["accent"]), (signal_word(h.q), 120, P["text"]), (sp, 100, P["text"]),
-                            (ago(h.last), 140, P["muted"]), ("HAM" if h.svc else "MURS", 100, P["muted"])):
+                            (ago(h.last), 140, P["muted"])):
                 self.label(row, t, 14, c == P["accent"], color=c, width=w, anchor="w").pack(side="left", padx=(8, 0), pady=6)
 
     # ------------------------------------------------------------ Forms
@@ -730,7 +999,11 @@ class App(ctk.CTk):
         dst = dict(self.dests).get(name, protocol.ALL)
         meta = {"kind": "form", "form": self.form_name, "values": vals, "subject": self.form_name,
                 "text": forms.to_text(self.form_name, vals)}
-        self.engine.send_message(dst, name, meta, [])
+        o = self.engine.send_message(dst, name, meta, [])
+        self.sent.append({"id": self.new_id(), "to": name, "title": o.title, "body": meta["text"], "files": [],
+                          "mid": o.mid, "state": o.state, "emergency": False, "from": self.s.my_name,
+                          "form": (self.form_name, vals)})
+        self.persist()
         self.status_set("Sending form to %s…" % name)
 
     # ------------------------------------------------------------ popups
@@ -870,10 +1143,28 @@ class App(ctk.CTk):
             else:
                 self.txrx.configure(text="  Receiving", text_color=P["text"])
         elif kind == "heard":
+            self._throttle("strip", self.refresh_strip, 1500)
             if self.tab == "Stations heard":
                 self._throttle("heard", lambda: self.show_tab("Stations heard"))
         elif kind == "receiving":
-            self.status_set("Receiving from %s · %d%%" % (kw["name"], int(kw["frac"] * 100)))
+            left = kw.get("left") or 0
+            txt = "Receiving from %s" % kw["name"]
+            if kw.get("title"):
+                txt += " · %s" % kw["title"]
+            txt += " · %d%%" % int(kw["frac"] * 100)
+            if left > 5:
+                txt += " · %s left" % about_time(left)
+            self.set_progress(text=txt, frac=kw["frac"], who=kw["name"], key=kw["key"], kind="rx")
+        elif kind == "sending":
+            txt = "Sending to %s · %s · part %d of %d" % (kw["name"], kw["title"], kw["part"], kw["parts"])
+            if kw["left"] > 5:
+                txt += " · %s left" % about_time(kw["left"])
+            self.set_progress(text=txt, frac=(kw["part"] - 1) / max(1, kw["parts"]), who=kw["name"],
+                              key=("tx", kw["mid"]), kind="tx", parts=kw["parts"], part=kw["part"])
+        elif kind == "need":
+            self.set_progress(text="Asked %s for missing parts%s · waiting…" %
+                              (kw["name"], (" of " + kw["title"]) if kw.get("title") else ""),
+                              frac=None, who=kw["name"], key=kw["key"], kind="need")
         elif kind == "message":
             meta, files = kw["meta"], kw["files"]
             body = ""
@@ -888,18 +1179,36 @@ class App(ctk.CTk):
                     "form": (meta.get("form"), meta.get("values", {})) if meta.get("kind") == "form" else None}
             self.inbox = [i for i in self.inbox if not (i.get("incomplete") and i.get("key") == kw.get("key"))]
             self.add_inbox(item)
+            self.clear_progress(kw.get("key"))
             self.status_set("Message from %s" % item["from"])
         elif kind == "incomplete":
-            item = {"from": kw["name"], "src": None, "title": "Incomplete (%d%% received)" % int(kw["frac"] * 100),
-                    "body": "Part of this transfer didn't come through.\nClick \"Ask for missing parts\" and "
-                            "%s's station will send only what's missing." % kw["name"],
-                    "incomplete": True, "key": kw["key"], "signal": ""}
+            what = kw.get("title") or "transfer"
+            body = ("Part of this transfer didn't come through.\nClick \"Ask for missing parts\" and "
+                    "%s's station will send only what's missing." % kw["name"])
+            if kw.get("no_answer"):
+                body = ("No answer from %s.\nTheir station may need someone to click Resend, or it isn't hearing you.\n\n"
+                        % kw["name"]) + body
+            item = {"from": kw["name"], "src": None, "title": "Incomplete: %s (%d%% received)" % (what, int(kw["frac"] * 100)),
+                    "body": body, "incomplete": True, "key": kw["key"], "signal": ""}
             self.inbox = [i for i in self.inbox if i.get("key") != kw["key"]]
             self.add_inbox(item)
+            self.clear_progress(kw["key"])
+            if kw.get("no_answer"):
+                self.popup(("noanswer", kw["key"]), "No answer",
+                           "No answer from %s.\nTheir station may need someone to click Resend,\nor it isn't hearing you." % kw["name"],
+                           [("Ask again", lambda k=kw["key"]: self.engine and self.engine.request_missing(k)), ("OK", None)])
         elif kind == "outgoing":
             o = e.outgoing.get(kw["mid"]) if e else None
+            if o and o.state in ("sent", "waiting", "delivered"):
+                self.clear_progress(("tx", kw["mid"]))
             if o and o.state == "delivered":
                 self.status_set("Delivered to %s: %s" % (o.dst_name, o.title))
+            for it in self.sent:
+                if o and it.get("mid") == o.mid and it.get("state") != o.state:
+                    it["state"] = o.state
+                    self.persist()
+                    if self.tab == "Inbox" and self.box_view == "Sent":
+                        self._throttle("sentview", lambda: self.show_tab("Inbox"))
             if self.tab == "Net / Roll call":
                 self._throttle("net", lambda: self.show_tab("Net / Roll call"))
         elif kind == "popup":
@@ -989,7 +1298,13 @@ class App(ctk.CTk):
     def tick(self):
         self.update_station_badge()
         e = self.engine
-        if e is not None and not (self.s["mode"] == "HAM" and e.network_on):
+        self._ticks = getattr(self, "_ticks", 0) + 1
+        if self._ticks % 20 == 0:
+            self.refresh_strip()
+        x = self.xfer
+        if x is not None and time.time() - x["t"] > (90 if x.get("kind") == "need" else 40):
+            self.clear_progress()
+        if e is not None and self.s["mode"] != "HAM":
             rem = e.at_station_remaining()
             if 0 < rem <= 120 and not self.warned_at_station:
                 self.warned_at_station = True
@@ -1002,6 +1317,8 @@ class App(ctk.CTk):
     def toggle_network(self):
         if self.engine:
             self.engine.network_on = bool(self.net_switch.get())
+            self.s["network_on"] = self.engine.network_on
+            self.s.save()
             self.status_set("Network ON: UVLink sends, answers and relays file transfers automatically. "
                             "It does not mean you are on the air." if self.engine.network_on else
                             "Network OFF: nothing transmits unless you click.")
@@ -1011,16 +1328,43 @@ class App(ctk.CTk):
     def start_radio(self):
         self.stop_radio()
         s = self.s
+        if not s["lan_test"]:
+            self.check_digirig()
         ptt = audio.PTT(int(s["ptt_method"]), s["ptt_port"], int(s["cm108_gpio"]))
         if ptt.error:
             self.status_set("PTT: " + ptt.error, self.P["emerg"])
         self.audio = audio.AudioEngine(s["in_device"], s["out_device"], lan=bool(s["lan_test"]), ptt=ptt,
                                        level=float(s["out_level"]), on_error=lambda m: self.emit("error", text=m))
         self.engine = protocol.Engine(s, self.audio, self.emit)
+        if self.kept_transfers:
+            self.engine.import_state(self.kept_transfers)
         self.decoder = audio.Decoder(self.audio, self.engine.on_decoded)
         self.engine.decoder = self.decoder
         self.decoder.start()
         self.refresh_header()
+
+    def check_digirig(self, background=True):
+        """Find the Digirig's COM port by its USB ID and use it, so a changed COM number or a leftover
+        VOX setting can't stop the radio from keying."""
+        s = self.s
+        port, cands = audio.find_digirig_port(s["in_device"])
+        if not cands:
+            return
+        msgs = []
+        if port is None and s["ptt_port"] in cands:
+            port = s["ptt_port"]            # several Digirigs and it can't tell: keep the one chosen
+        if port is None:
+            port = cands[0]
+            msgs.append("More than one Digirig found. Using %s; change it in Setup if needed." % port)
+        if int(s["ptt_method"]) == 0 and looks_digirig(s["in_device"], s["out_device"]):
+            s["ptt_method"] = 1
+            msgs.append("Push-to-talk set to Serial port RTS.")
+        if int(s["ptt_method"]) in (1, 2) and s["ptt_port"] != port:
+            s["ptt_port"] = port
+            msgs.insert(0, "Digirig found on %s." % port)
+        if msgs:
+            s.save()
+            self.after(1500, lambda: self.status_set(" ".join(msgs), self.P["accent"]))
 
     def stop_radio(self):
         if self.decoder:
@@ -1099,7 +1443,7 @@ class App(ctk.CTk):
         self.popup("about", "About UVLink",
                    "UVLink %s\n\nMessages, forms, photos and small files over MURS and 2 m / 70 cm FM radios.\n\n"
                    "Free software under the GNU GPL version 3. Copyright MRVDA.\ngithub.com/MRVDA/UVLink\n\n"
-                   "UVLink keeps no logs." % __version__, [("OK", None)])
+                   "UVLink keeps no logs. Your messages and files stay until you delete them." % __version__, [("OK", None)])
 
     def update_clicked(self):
         if self.busy_transfer():
@@ -1109,6 +1453,11 @@ class App(ctk.CTk):
 
         def show(*args):
             self.ui(lambda: (self.status_set(""), self.popup(*args)))
+        if self.update_info:
+            self.status_set("")
+            self.popup("upd", "Update", "UVLink %s is ready.\nYour settings and messages will stay." % self.update_info["version"],
+                       [("Update now", lambda i=self.update_info: self.do_update(i)), ("Not now", None)])
+            return
 
         def work():
             try:
@@ -1123,6 +1472,32 @@ class App(ctk.CTk):
                                                  [("Update now", lambda: self.do_update(info)), ("Not now", None)]))
         threading.Thread(target=work, daemon=True).start()
 
+    def auto_update_check(self):
+        """At start and every 8 hours: look on GitHub (internet only, never the radio). Ask before installing."""
+        self.after(8 * 3600 * 1000, self.auto_update_check)
+
+        def work():
+            try:
+                info = updater.check()
+            except Exception:
+                return                      # no internet: say nothing, try again in 8 hours
+            if info:
+                self.ui(lambda: self.update_found(info))
+        threading.Thread(target=work, daemon=True).start()
+
+    def update_found(self, info):
+        P = self.P
+        self.update_info = info
+        try:
+            self.update_btn.configure(text="Update ready", fg_color=P["accent"], text_color=P["on_accent"])
+        except Exception:
+            pass
+        if info["version"] in self.update_told:
+            return
+        self.update_told.add(info["version"])
+        self.popup("upd", "Update", "UVLink %s is ready.\nYour settings and messages will stay." % info["version"],
+                   [("Update now", lambda: self.do_update(info)), ("Later", None)])
+
     def do_update(self, info):
         if self.busy_transfer():
             self.popup("upd", "Update", "Finish or stop the current transfer first.", [("OK", None)])
@@ -1136,6 +1511,7 @@ class App(ctk.CTk):
                 msg = str(ex) if isinstance(ex, ValueError) else "The download didn't finish. Nothing was changed."
                 self.ui(lambda: (self.status_set(""), self.popup("upd", "Update", msg, [("OK", None)])))
                 return
+            self.ui(lambda: self.persist(False))
             updater.launch_helper(z)
             self.ui(self.quit_app)
         threading.Thread(target=work, daemon=True).start()
@@ -1151,7 +1527,6 @@ class App(ctk.CTk):
         box.pack(fill="both", expand=True, padx=14, pady=14)
         rows = [("Largest file to send", "max_file_kb", ["5", "10", "15", "20", "30"], "KB"),
                 ("Longest time per transfer", "max_minutes", ["2", "3", "5", "7", "10"], "minutes"),
-                ("Cooldown between files", "cooldown_min", ["0", "2", "5", "10"], "minutes"),
                 ("Fastest speed this radio can use", "max_speed", ["1", "2", "3"], "(1 = UV1, 3 = UV3)")]
         menus = {}
         for text, key, vals, unit in rows:
@@ -1178,6 +1553,12 @@ class App(ctk.CTk):
         Setup(self)
 
     def quit_app(self):
+        try:
+            if getattr(self, "_persist_job", None):
+                self.after_cancel(self._persist_job)
+            self.persist(False)
+        except Exception:
+            pass
         try:
             self.stop_radio()
         finally:
@@ -1297,11 +1678,13 @@ class Setup(ctk.CTkToplevel):
     def step2(self):
         a = self.app
         ports = audio.list_serial_ports() or ["(none found)"]
-        digirig = next((x for x in ports if "CP210" in x), None)
+        found, cands = audio.find_digirig_port(str(self.vals.get("in_device", "")))
+        found = found or (cands[0] if cands else None)
+        digirig = next((x for x in ports if audio.port_name(x) == found), None) if found else None
         method = self.vals["ptt_method"]
         if isinstance(method, str):
             method = audio.PTT.METHODS.index(method) if method in audio.PTT.METHODS else 0
-        if digirig and int(method) == 0 and not self.s["setup_done"]:
+        if digirig and int(method) == 0:
             method = 1                       # a Digirig keys the radio with RTS on its serial port
         self.L("How does the computer key the radio?").pack(anchor="w", pady=(4, 2))
         m = a.option(self.inner, audio.PTT.METHODS, width=360)
@@ -1310,8 +1693,10 @@ class Setup(ctk.CTkToplevel):
         self.L("Serial port (for RTS / DTR)").pack(anchor="w", pady=(12, 2))
         p = a.option(self.inner, ports, width=420)
         cur = next((x for x in ports if audio.port_name(x) == self.vals["ptt_port"]), None)
-        if cur or digirig:
-            p.set(cur or digirig)
+        if digirig and (cur is None or audio.port_name(cur) not in cands):
+            cur = digirig                    # the saved port isn't a Digirig (or is gone): use the Digirig
+        if cur:
+            p.set(cur)
         p.pack(anchor="w")
         self.L("Digirig: choose \"Serial port RTS\" and the Silicon Labs CP210x port.\n"
                "Turn the radio's own VOX off when using a serial or USB PTT cable.", 13,
@@ -1428,8 +1813,14 @@ class Setup(ctk.CTkToplevel):
         return v
 
     def cancel(self):
-        self.destroy()
-        if not self.finished:
+        """Closing Setup with the X keeps what was set, the same as Finish."""
+        if self.finished:
+            self.destroy()
+            return
+        try:
+            self.finish()
+        except Exception:
+            self.destroy()
             self.app.start_radio()
 
     def finish(self):

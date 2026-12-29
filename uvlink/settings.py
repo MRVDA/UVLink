@@ -97,14 +97,20 @@ DEFAULTS = {
     "out_level": 0.5,
     "tx_lead": 0.4,              # seconds of lead-in for PTT/VOX keying delay
     "busy_level": 0.02,          # receive level that counts as "channel in use"
-    "max_file_kb": 10,
+    "max_file_kb": 20,
     "max_minutes": 5,
-    "cooldown_min": 5,
     "max_speed": 3,              # 1..3: fastest speed this radio may use
     "lan_test": False,
     "photo_size": "Medium",
     "setup_done": False,
+    "network_on": False,         # HAM only; remembered between runs
+    "settings_version": 2,
 }
+
+
+def messages_path():
+    """The Inbox and sent messages, kept until the user deletes them. No record of activity."""
+    return settings_dir() / "messages.dat"
 
 
 class Settings(dict):
@@ -118,7 +124,13 @@ class Settings(dict):
                 if k in DEFAULTS:
                     self[k] = v
         except (OSError, ValueError):
-            pass
+            data = None
+        if data is not None and int(data.get("settings_version", 1)) < 2:
+            # 0.1.2: a Large photo (20 KB) must fit
+            if int(self.get("max_file_kb", 20)) < 20:
+                self["max_file_kb"] = 20
+            self["settings_version"] = 2
+            self.save()
         if not self.get("station_id"):
             self["station_id"] = random.randrange(1, 0xFFFFFFFE)
             self.save()
@@ -127,10 +139,16 @@ class Settings(dict):
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".tmp")
+            out = {}
+            for k in DEFAULTS:
+                v = self[k]
+                if hasattr(v, "item"):            # a numpy number: plain Python value
+                    v = v.item()
+                out[k] = v
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({k: self[k] for k in DEFAULTS}, f, indent=1)
+                json.dump(out, f, indent=1)
             os.replace(tmp, self.path)
-        except OSError:
+        except (OSError, TypeError, ValueError):
             pass
 
     @property

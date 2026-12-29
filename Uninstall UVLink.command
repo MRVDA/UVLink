@@ -5,11 +5,18 @@ pkill -f "UVLink/app/UVLink.pyw" 2>/dev/null
 sleep 1
 rm -f "$HOME/Desktop/UVLink"
 rm -rf "$HOME/Applications/UVLink.app"
-rm -rf "$HOME/Library/Application Support/UVLink"
-if [ -d "$HOME/Documents/UVLink" ]; then
-  printf "\n  Keep your saved messages and files in Documents/UVLink? (Y = keep, N = delete) "
+S="$HOME/Library/Application Support/UVLink"
+KEEP=1
+if [ -d "$HOME/Documents/UVLink" ] || [ -f "$S/messages.dat" ]; then
+  printf "\n  Keep your messages (Inbox, Sent and Documents/UVLink)? (Y = keep, N = delete) "
   read -r A
-  case "$A" in [Nn]*) rm -rf "$HOME/Documents/UVLink"; echo "  Saved messages deleted." ;; *) echo "  Saved messages kept in Documents/UVLink." ;; esac
+  case "$A" in [Nn]*) KEEP=0 ;; esac
+fi
+if [ -d "$S" ]; then
+  if [ $KEEP = 1 ]; then find "$S" -mindepth 1 -maxdepth 1 ! -name messages.dat -exec rm -rf {} +; else rm -rf "$S"; fi
+fi
+if [ -d "$HOME/Documents/UVLink" ]; then
+  if [ $KEEP = 1 ]; then echo "  Messages kept."; else rm -rf "$HOME/Documents/UVLink"; echo "  Messages deleted."; fi
 fi
 cd /tmp
 rm -rf "$HOME/Applications/UVLink"

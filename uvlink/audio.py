@@ -9,6 +9,7 @@
 """Sound card, PTT and the LAN test link. Everything is kept in memory; nothing is written to disk."""
 
 import socket
+import sys
 import struct
 import threading
 import time
@@ -153,6 +154,72 @@ def list_serial_ports():
 
 def port_name(label):
     return (label or "").split(" · ")[0].strip()
+
+
+# ---------------------------------------------------------------- finding the Digirig
+
+DIGIRIG_VID, DIGIRIG_PID = 0x10C4, 0xEA60          # Silicon Labs CP210x, the Digirig's serial chip
+
+
+def digirig_ports():
+    """COM ports that are a CP210x, the chip inside a Digirig. Found by USB ID, not by COM number."""
+    try:
+        from serial.tools import list_ports
+        return sorted(p.device for p in list_ports.comports()
+                      if p.vid == DIGIRIG_VID and p.pid == DIGIRIG_PID)
+    except Exception:
+        return []
+
+
+def looks_like_digirig_audio(name):
+    n = (name or "").lower()
+    return any(w in n for w in ("digirig", "usb audio device", "usb pnp sound", "cm108", "c-media"))
+
+
+def _win_containers():
+    """Windows only: which COM ports and sound cards are parts of the same USB device.
+    -> (ports {COMn: container}, sound [(name, container)]). Read-only query, nothing is changed."""
+    import subprocess
+    ps = ("$ErrorActionPreference='SilentlyContinue';"
+          "Get-PnpDevice -PresentOnly | Where-Object { $_.Class -eq 'Ports' -or $_.Class -eq 'AudioEndpoint' } | "
+          "ForEach-Object { $c=(Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName DEVPKEY_Device_ContainerId).Data;"
+          " Write-Output ($_.Class + [char]9 + $_.FriendlyName + [char]9 + $c) }")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True,
+                         text=True, timeout=20, creationflags=flags).stdout
+    ports, sound = {}, []
+    import re
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3 or not parts[2].strip():
+            continue
+        cls, name, cont = parts[0].strip(), parts[1].strip(), parts[2].strip().lower()
+        if cls == "Ports":
+            m = re.search(r"\((COM\d+)\)", name)
+            if m:
+                ports[m.group(1)] = cont
+        else:
+            sound.append((name, cont))
+    return ports, sound
+
+
+def find_digirig_port(sound_name=""):
+    """-> (port or None, candidates). One Digirig: its port. Several: the one built into the same
+    USB device as the sound card UVLink listens to (Windows). Can't tell: None."""
+    cands = digirig_ports()
+    if len(cands) <= 1:
+        return (cands[0] if cands else None), cands
+    if sys.platform.startswith("win") and sound_name:
+        try:
+            ports, sound = _win_containers()
+            want = sound_name.strip().lower()
+            conts = {c for n, c in sound if n.lower().startswith(want[:31]) or want.startswith(n.lower()[:31])}
+            hits = [p for p in cands if ports.get(p) in conts]
+            if len(hits) == 1:
+                return hits[0], cands
+        except Exception:
+            pass
+    return None, cands
 
 
 # ---------------------------------------------------------------- PTT
